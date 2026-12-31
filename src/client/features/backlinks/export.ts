@@ -3,23 +3,21 @@ import type {
   BacklinksSearchState,
   BacklinksTabRows,
 } from "./backlinksPageTypes";
-import type { DomainRatings } from "./useAhrefsDomainRatings";
+import type {
+  MozLinkRow,
+  MozLinkingDomainRow,
+  MozTopPageRow,
+} from "@/server/features/backlinks/services/mozBacklinksSchema";
+import { sourceHost } from "./moz/mozLinkRows";
 
-/**
- * Builds the export table for the active tab. When `domainRatings` is loaded
- * (the user clicked "Ahrefs DR"), an Ahrefs DR column is included for the
- * Backlinks and Referring Domains tabs, matching the on-screen table.
- */
+export type BacklinksExport = { headers: string[]; rows: CsvValue[][] };
+
+/** Builds the export table for the active tab, matching the on-screen table. */
 export function buildBacklinksTabExport(args: {
   tab: BacklinksSearchState["tab"];
   rows: BacklinksTabRows;
-  domainRatings?: DomainRatings | null;
-}): { headers: string[]; rows: CsvValue[][] } {
-  const { tab, rows, domainRatings } = args;
-  const ratingFor = (domain: string | null | undefined): CsvValue => {
-    if (!domainRatings || !domain) return null;
-    return domainRatings[domain.replace(/^www\./, "")] ?? null;
-  };
+}): BacklinksExport {
+  const { tab, rows } = args;
 
   if (tab === "backlinks") {
     return {
@@ -32,7 +30,6 @@ export function buildBacklinksTabExport(args: {
         "Dofollow",
         "Rel Attributes",
         "Domain Rank",
-        ...(domainRatings ? ["Ahrefs DR"] : []),
         "Source Page Rank",
         "Target Rank",
         "Spam Score",
@@ -51,7 +48,6 @@ export function buildBacklinksTabExport(args: {
         row.isDofollow,
         row.relAttributes.join(", "),
         row.domainFromRank,
-        ...(domainRatings ? [ratingFor(row.domainFrom)] : []),
         row.pageFromRank,
         row.rank,
         row.spamScore,
@@ -71,7 +67,6 @@ export function buildBacklinksTabExport(args: {
         "Backlinks",
         "Referring Pages",
         "Rank",
-        ...(domainRatings ? ["Ahrefs DR"] : []),
         "Spam Score",
         "First Seen",
         "Broken Backlinks",
@@ -82,7 +77,6 @@ export function buildBacklinksTabExport(args: {
         row.backlinks,
         row.referringPages,
         row.rank,
-        ...(domainRatings ? [ratingFor(row.domain)] : []),
         row.spamScore,
         row.firstSeen,
         row.brokenBacklinks,
@@ -105,6 +99,79 @@ export function buildBacklinksTabExport(args: {
       row.referringDomains,
       row.rank,
       row.brokenBacklinks,
+    ]),
+  };
+}
+
+/** Only the loaded, filtered rows, with the same grouping as the table. */
+export function buildMozTabExport(
+  tab: BacklinksSearchState["tab"],
+  links: MozLinkRow[],
+  domains: MozLinkingDomainRow[],
+  pages: MozTopPageRow[],
+): BacklinksExport {
+  if (tab === "backlinks")
+    return {
+      headers: [
+        "Domain",
+        "Source URL",
+        "Target URL",
+        "Anchor",
+        "Nofollow",
+        "Redirect",
+        "Domain Authority",
+        "Page Authority",
+        "Spam Score (%)",
+        "First Seen",
+        "Last Seen",
+        "Lost At",
+      ],
+      rows: links.map((row) => [
+        sourceHost(row),
+        row.sourceUrl,
+        row.targetUrl,
+        row.anchorText,
+        row.nofollow,
+        row.redirect,
+        row.sourceDomainAuthority,
+        row.sourcePageAuthority,
+        row.sourceSpamScore,
+        row.firstSeen,
+        row.lastSeen,
+        row.lostAt,
+      ]),
+    };
+  if (tab === "domains")
+    return {
+      headers: [
+        "Domain",
+        "Linking Pages",
+        "Domain Authority",
+        "Spam Score (%)",
+        "Lost Pages",
+      ],
+      rows: domains.map((row) => [
+        row.domain,
+        row.linkingPages,
+        row.domainAuthority,
+        row.spamScore,
+        row.lostPages,
+      ]),
+    };
+  return {
+    headers: [
+      "Page",
+      "External Linking Pages",
+      "Referring Domains",
+      "Page Authority",
+      "Status",
+    ],
+    rows: pages.map((row) => [
+      row.page,
+      row.externalLinks,
+      row.linkingDomains,
+      row.pageAuthority,
+      row.httpCode,
     ]),
   };
 }

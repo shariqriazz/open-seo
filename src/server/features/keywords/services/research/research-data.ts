@@ -5,11 +5,8 @@ import {
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { CreditFeature } from "@/shared/billing-credit-features";
 import { createDataforseoClient } from "@/server/lib/dataforseo";
-import {
-  normalizeIntent,
-  normalizeKeyword,
-  type EnrichedKeyword,
-} from "./helpers";
+import { normalizeKeyword } from "@/shared/keyword-text";
+import { normalizeIntent, type EnrichedKeyword } from "./helpers";
 import type { KeywordSource } from "./selection";
 
 type FetchResearchRowsParams = {
@@ -20,6 +17,8 @@ type FetchResearchRowsParams = {
   source: KeywordSource;
   includeClickstreamData?: boolean;
   ignoreSynonyms?: boolean;
+  /** DataForSEO filters; only the suggestions source sends them. */
+  filters?: unknown[];
   // Attribute the DataForSEO spend to a specific feature (e.g. "agent");
   // defaults to the path-derived feature when omitted.
   creditFeature?: CreditFeature;
@@ -159,6 +158,7 @@ export async function fetchResearchRowsBySource(
         limit: params.resultLimit,
         includeClickstreamData: params.includeClickstreamData,
         ignoreSynonyms: params.ignoreSynonyms,
+        filters: params.filters,
         creditFeature: params.creditFeature,
       }),
     );

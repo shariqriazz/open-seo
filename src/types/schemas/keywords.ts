@@ -1,3 +1,4 @@
+import { MAX_ORGANIC_DEPTH } from "@/shared/rank-tracking";
 import { z } from "zod";
 import { TAG_COLOR_KEYS } from "@/shared/tag-colors";
 import {
@@ -92,6 +93,10 @@ export const removeSavedKeywordsSchema = z.object({
   savedKeywordIds: z.array(z.string().min(1)).min(1).max(2000),
 });
 
+export const keywordSuggestionsSchema = z.object({
+  projectId: z.string().min(1),
+});
+
 export const getSavedKeywordsSchema = z.object({
   projectId: z.string().min(1),
   search: z.string().trim().max(200).optional(),
@@ -174,6 +179,8 @@ export const deleteSavedKeywordTagSchema = z.object({
 
 export const refreshSavedKeywordMetricsSchema = z.object({
   projectId: z.string().min(1),
+  /** Only these saved keywords, e.g. a list just imported. Default: all. */
+  savedKeywordIds: z.array(z.string().min(1)).min(1).max(2000).optional(),
 });
 
 export type ResearchKeywordsInput = z.infer<typeof researchKeywordsSchema>;
@@ -216,10 +223,8 @@ export const serpAnalysisSchema = z.object({
   languageCode: z.string().min(2).max(8).optional(),
   // Same area as the research it belongs to, for a local SERP.
   locationName: z.string().trim().min(1).max(200).optional(),
-  // Only the two depths the app offers: the default top-20 snapshot, and the
-  // full 100 the SERP panel buys when a user pages past the loaded results.
-  // Each 10 of depth is another crawled Google page (~2.5 credits).
-  depth: z.union([z.literal(20), z.literal(100)]).default(20),
+  // The panel buys a deeper search only when the user asks for more results.
+  depth: z.union([z.literal(10), z.literal(MAX_ORGANIC_DEPTH)]).default(10),
 });
 
 /* ------------------------------------------------------------------ */

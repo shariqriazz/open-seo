@@ -1,11 +1,13 @@
 import { waitUntil } from "cloudflare:workers";
 import { createFileRoute } from "@tanstack/react-router";
 import { ReportRepository } from "@/server/features/reports/repositories/ReportRepository";
+import { brandReport } from "@/server/features/reports/brandReport";
 import {
   SHARE_TOKEN_PATTERN,
   sharesEnabled,
 } from "@/server/features/reports/shareAccess";
 import { captureServerEvent } from "@/server/lib/posthog";
+import { parseReportGrids } from "@/server/features/reports/reportGridData";
 import { createReportMapGrants } from "@/server/features/reports/reportMapGrant";
 import { reportDocumentResponse, textResponse } from "@/shared/report-sandbox";
 import { sharePath } from "@/shared/report-share";
@@ -57,6 +59,7 @@ async function handleSharedReportRequest(
   token: string,
   request: Request,
 ): Promise<Response> {
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
   const notShared = () => textResponse(NOT_SHARED_BODY, 404);
 
   if (!(await sharesEnabled())) return notShared();
@@ -73,7 +76,7 @@ async function handleSharedReportRequest(
   if (!report || report.archived) return notShared();
 
   // The document is only ever reachable inside the wrapper page's frame, so
-  // shared content always carries OpenSEO's chrome; there is no print mode
+  // shared content always carries the share controls; there is no print mode
   // here, because a cancelled print dialog would leave a bare report open
   // top-level on the app domain. Members print from the app. The redirect
   // needs the header to say the request is top-level: a client that sends no
@@ -92,6 +95,12 @@ async function handleSharedReportRequest(
     report.id,
   );
   if (html === null) return notShared();
+  const document = parseReportGrids(html);
+  if (!document)
+    return textResponse(
+      "This report has invalid rank grid data. Ask the author to correct it and save again.",
+      422,
+    );
 
   waitUntil(
     (async () => {
@@ -115,10 +124,10 @@ async function handleSharedReportRequest(
     })(),
   );
 
-  return reportDocumentResponse(html, {
+  return reportDocumentResponse(brandReport(document.html, report.branding), {
     cacheControl: EDGE_CACHE_CONTROL,
     noindex: true,
-    mapGrants: await createReportMapGrants(html),
+    mapGrants: await createReportMapGrants(document.blocks),
   });
 }
 

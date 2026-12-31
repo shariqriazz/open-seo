@@ -1,3 +1,4 @@
+import { isHostedClientAuthMode } from "@/lib/auth-mode";
 import { useState } from "react";
 import {
   keepPreviousData,
@@ -6,9 +7,7 @@ import {
   useQuery,
   type QueryClient,
 } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
-import { FormDialog } from "@/client/components/FormDialog";
-import { Button } from "@/client/components/ui/button";
+import { Btn, GlassDialog } from "@/client/components/optic";
 import {
   Field,
   FieldDescription,
@@ -19,10 +18,12 @@ import {
   runAiVisibilityCheck,
   setAiVisibilitySchedule,
 } from "@/serverFunctions/ai-visibility";
-import type {
-  AiRun,
-  AiScheduleInterval,
-  AiTracker,
+import {
+  aiCheckDuration,
+  aiMoney,
+  type AiRun,
+  type AiScheduleInterval,
+  type AiTracker,
 } from "@/shared/ai-visibility";
 import { ScheduleField } from "@/client/features/rank-tracking/ScheduleField";
 import {
@@ -30,7 +31,7 @@ import {
   randomScheduleDate,
   withBrowserTimeZone,
 } from "@/client/features/rank-tracking/scheduleTime";
-import { AiLoading, AiQueryError, aiMoney, aiVisibilityKey } from "./shared";
+import { AiLoading, AiQueryError, aiVisibilityKey } from "./shared";
 
 const costEstimateQueryOptions = ({
   projectId,
@@ -120,7 +121,6 @@ export function TrackingCostReview({
     placeholderData: keepPreviousData,
   });
   const cost = estimate.data;
-  // Run now collects live answers; scheduled runs use the cheaper queue.
   const runCostUsd =
     (mode === "check" ? cost?.runNowCostUsd : cost?.costUsd) ?? 0;
   const start = useMutation({
@@ -131,6 +131,7 @@ export function TrackingCostReview({
           data: {
             projectId,
             enabled: true,
+            maxBaselineCostUsd: cost.baselineCostUsd ?? 0,
             scheduleInterval,
             // An unchanged schedule keeps its next check.
             scheduleTime:
@@ -155,7 +156,9 @@ export function TrackingCostReview({
   });
 
   return (
-    <FormDialog
+    <GlassDialog
+      closeButton
+      busy={start.isPending}
       title={
         mode === "check"
           ? "Run now"
@@ -163,32 +166,30 @@ export function TrackingCostReview({
             ? "Change tracking schedule"
             : "Schedule tracking"
       }
-      onClose={() => {
-        if (!start.isPending) onClose();
-      }}
+      onClose={onClose}
       actions={
         <>
-          <Button variant="ghost" disabled={start.isPending} onClick={onClose}>
+          <Btn variant="quiet" disabled={start.isPending} onClick={onClose}>
             Cancel
-          </Button>
-          <Button
+          </Btn>
+          <Btn
+            variant="primary"
             disabled={
               !cost ||
               // Approve only the current price, not the preloaded one
               // still being refreshed.
               estimate.isFetching ||
-              start.isPending ||
               cost.observations === 0
             }
+            pending={start.isPending}
             onClick={() => start.mutate()}
           >
-            {start.isPending && <Loader2 className="size-4 animate-spin" />}
             {mode === "check"
               ? "Run now"
               : tracker.enabled
                 ? "Save schedule"
                 : "Start tracking"}
-          </Button>
+          </Btn>
         </>
       }
     >
@@ -220,20 +221,41 @@ export function TrackingCostReview({
             )}
             <Field>
               <FieldLabel>
-                {mode === "schedule" ? "Cost per run" : "Cost"}
+                {mode === "schedule" ? "Cost per scheduled check" : "Cost"}
               </FieldLabel>
               <span className="text-2xl font-semibold tabular-nums">
+                {mode === "schedule" && "Up to "}
                 {aiMoney(runCostUsd)}
               </span>
               <FieldDescription>
                 {/* No per-answer price: engines cost different amounts. */}
-                {`${cost.observations} ${cost.observations === 1 ? "answer" : "answers"}${mode === "schedule" ? ` · about ${aiMoney(cost.monthlyCostUsd)} a month (${cost.checksPerMonth} ${cost.checksPerMonth === 1 ? "run" : "runs"})` : " · live answers, ready in a few minutes"}`}
+                {cost.observations}{" "}
+                {cost.observations === 1 ? "answer" : "answers"}
+                {mode === "schedule"
+                  ? ` · about ${aiMoney(cost.monthlyCostUsd)} a month for ${cost.checksPerMonth} ${cost.checksPerMonth === 1 ? "check" : "checks"}`
+                  : isHostedClientAuthMode() &&
+                    ` · usually ready in ${aiCheckDuration(cost.observations)}`}
               </FieldDescription>
+              {mode === "schedule" && cost.baselineCostUsd != null && (
+                <FieldDescription>
+                  A one-time first check runs now for{" "}
+                  <strong>{aiMoney(cost.baselineCostUsd)}</strong>
+                  {isHostedClientAuthMode() &&
+                    `, usually ready in ${aiCheckDuration(cost.observations)}`}
+                  .
+                </FieldDescription>
+              )}
+              {/* Pausing keeps the next check, so only a tracker never scheduled has none. */}
+              {mode === "check" && tracker.nextCheckAt && (
+                <FieldDescription>
+                  Your scheduled tracking doesn't change.
+                </FieldDescription>
+              )}
             </Field>
             {start.error && <AiQueryError error={start.error} />}
           </>
         )
       )}
-    </FormDialog>
+    </GlassDialog>
   );
 }

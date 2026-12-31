@@ -7,18 +7,16 @@ import {
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { RefreshSavedKeywordMetricsInput } from "@/types/schemas/keywords";
 
-// Cap concurrent D1 upserts per group. A project can accumulate thousands of
-// saved keywords in one location/language, and fanning out one promise each
-// would flood D1/Worker resources; write in bounded chunks instead.
-const REFRESH_UPSERT_BATCH_SIZE = 100;
-
 export async function refreshSavedKeywordMetrics(
   input: RefreshSavedKeywordMetricsInput,
   billingCustomer: BillingCustomerContext,
 ): Promise<{ updated: number }> {
-  const { rows } = await KeywordResearchRepository.listSavedKeywordsByProject({
-    projectId: input.projectId,
-  });
+  const { rows: allRows } =
+    await KeywordResearchRepository.listSavedKeywordsByProject({
+      projectId: input.projectId,
+    });
+  const onlyIds = input.savedKeywordIds && new Set(input.savedKeywordIds);
+  const rows = onlyIds ? allRows.filter((r) => onlyIds.has(r.row.id)) : allRows;
 
   if (rows.length === 0) return { updated: 0 };
 
@@ -46,27 +44,24 @@ export async function refreshSavedKeywordMetrics(
       metrics.map((metric) => [metric.keyword.toLowerCase(), metric]),
     );
 
-    for (let i = 0; i < groupRows.length; i += REFRESH_UPSERT_BATCH_SIZE) {
-      const chunk = groupRows.slice(i, i + REFRESH_UPSERT_BATCH_SIZE);
-      await Promise.all(
-        chunk.map((r) => {
-          const metric = byKeyword.get(r.row.keyword.toLowerCase());
-          if (!metric) return Promise.resolve();
-          return KeywordResearchRepository.upsertKeywordMetric({
-            projectId: input.projectId,
-            keyword: r.row.keyword,
-            locationCode,
-            languageCode,
+    await KeywordResearchRepository.upsertKeywordMetrics(
+      { projectId: input.projectId, locationCode, languageCode },
+      groupRows.flatMap(({ row }) => {
+        const metric = byKeyword.get(row.keyword.toLowerCase());
+        if (!metric) return [];
+        return [
+          {
+            keyword: row.keyword,
             searchVolume: metric.searchVolume,
             cpc: metric.cpc,
             competition: metric.competition,
             keywordDifficulty: metric.keywordDifficulty,
             intent: normalizeIntent(metric.intent),
-            monthlySearchesJson: JSON.stringify(metric.monthlySearches),
-          });
-        }),
-      );
-    }
+            monthlySearches: JSON.stringify(metric.monthlySearches),
+          },
+        ];
+      }),
+    );
 
     updated += byKeyword.size;
   }

@@ -1,7 +1,28 @@
-import { and, count, desc, eq, isNull, sum } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  isNotNull,
+  isNull,
+  ne,
+  sql,
+  sum,
+} from "drizzle-orm";
 import { db } from "@/db";
-import { projects, reports } from "@/db/schema";
-import type { ReportMetadata } from "@/types/schemas/reports";
+import { projects, reportBranding, reports } from "@/db/schema";
+import {
+  reportBrandingSchema,
+  type ReportBranding,
+} from "@/types/schemas/reportBranding";
+import { AppError } from "@/server/lib/errors";
+import { StarterSkill } from "@/types/schemas/agent";
+import type {
+  ReportHistoryQuery,
+  ReportMetadata,
+} from "@/types/schemas/reports";
+import { reportHistoryClauses } from "./reportHistoryClauses";
+import { reportSetupSchema } from "@/types/schemas/reportRuns";
 
 // Backing store for reports. Every query filters on `project_id` as well as
 // `id`: callers authorize the projectId they were given, not the child row, so
@@ -20,6 +41,7 @@ const metadataColumns = {
   createdBy: reports.createdBy,
   createdByUserId: reports.createdByUserId,
   sizeBytes: reports.sizeBytes,
+  skillsOutdated: reports.skillsOutdated,
   shareToken: reports.shareToken,
   sharedAt: reports.sharedAt,
   createdAt: reports.createdAt,
@@ -42,6 +64,38 @@ async function listReports(params: {
       .limit(params.limit)
       .offset(params.offset)
   );
+}
+
+async function listReportHistory(
+  params: ReportHistoryQuery & { canViewDetails: boolean },
+) {
+  const project = eq(reports.projectId, params.projectId);
+  const { match, sort } = reportHistoryClauses(params);
+  const [rows, [counts]] = await Promise.all([
+    db
+      .select(metadataColumns)
+      .from(reports)
+      .where(and(project, match))
+      .orderBy(sort, desc(reports.id))
+      .limit(params.limit)
+      .offset(params.offset),
+    db
+      .select({
+        totalCount: count(),
+        matchCount: match ? count(sql`case when ${match} then 1 end`) : count(),
+        audits: count(
+          sql`case when ${reports.skill} = ${StarterSkill.SeoAudit} then 1 end`,
+        ),
+      })
+      .from(reports)
+      .where(project),
+  ]);
+  return {
+    reports: rows,
+    totalCount: counts.totalCount,
+    matchCount: counts.matchCount,
+    hasSeoAudit: counts.audits > 0,
+  };
 }
 
 async function getReport(
@@ -140,14 +194,26 @@ async function insertReport(params: {
   html: string;
   skill: string | null;
   templateId: string | null;
+  guidance?: string;
   createdBy: string;
   createdByUserId: string;
   sizeBytes: number;
+  skillsOutdated: boolean;
 }): Promise<void> {
   const now = new Date().toISOString();
   await db
     .insert(reports)
     .values({ ...params, createdAt: now, updatedAt: now });
+}
+
+// Never include private writing guidance in lists, MCP reads or shared links.
+async function getSetup(projectId: string, reportId: string) {
+  const [row] = await db
+    .select({ skill: reports.skill, guidance: reports.guidance })
+    .from(reports)
+    .where(and(eq(reports.id, reportId), eq(reports.projectId, projectId)));
+  if (!row) throw new AppError("NOT_FOUND");
+  return row.guidance === null ? null : reportSetupSchema.parse(row);
 }
 
 // Content only: `created_by` and `created_by_user_id` are stamped at create and
@@ -156,14 +222,16 @@ async function insertReport(params: {
 async function updateReportContent(params: {
   reportId: string;
   projectId: string;
+  expectedShareToken: string | null;
   title: string;
   summary: string;
   html: string;
   skill: string | null;
   templateId: string | null;
   sizeBytes: number;
+  skillsOutdated: boolean;
 }): Promise<void> {
-  await db
+  const [updated] = await db
     .update(reports)
     .set({
       title: params.title,
@@ -171,15 +239,27 @@ async function updateReportContent(params: {
       html: params.html,
       skill: params.skill,
       templateId: params.templateId,
+      guidance: null,
       sizeBytes: params.sizeBytes,
+      skillsOutdated: params.skillsOutdated,
       updatedAt: new Date().toISOString(),
     })
     .where(
       and(
         eq(reports.id, params.reportId),
         eq(reports.projectId, params.projectId),
+        params.expectedShareToken === null
+          ? isNull(reports.shareToken)
+          : eq(reports.shareToken, params.expectedShareToken),
       ),
+    )
+    .returning({ id: reports.id });
+  if (!updated) {
+    throw new AppError(
+      "CONFLICT",
+      "The report or its sharing settings changed during the save. Reload the report and check its public link before replacing it.",
     );
+  }
 }
 
 // The share link's own read, and the second query here with no project id to
@@ -196,6 +276,8 @@ async function getSharedReportByToken(token: string): Promise<{
   skill: string | null;
   updatedAt: string;
   archived: boolean;
+  branding: ReportBranding | null;
+  brandingUpdatedAt?: string;
 } | null> {
   const [row] = await db
     .select({
@@ -208,14 +290,24 @@ async function getSharedReportByToken(token: string): Promise<{
       skill: reports.skill,
       updatedAt: reports.updatedAt,
       archivedAt: projects.archivedAt,
+      branding: reportBranding,
     })
     .from(reports)
     .innerJoin(projects, eq(projects.id, reports.projectId))
+    .leftJoin(
+      reportBranding,
+      eq(projects.organizationId, reportBranding.organizationId),
+    )
     .where(eq(reports.shareToken, token))
     .limit(1);
   if (!row) return null;
-  const { archivedAt, ...report } = row;
-  return { ...report, archived: archivedAt !== null };
+  const { archivedAt, branding, ...report } = row;
+  return {
+    ...report,
+    archived: archivedAt !== null,
+    branding: branding && reportBrandingSchema.parse(branding),
+    brandingUpdatedAt: branding?.updatedAt,
+  };
 }
 
 // Share state only, so minting or revoking a link never touches `updated_at` —
@@ -259,8 +351,29 @@ async function deleteReport(
   return deleted.length > 0;
 }
 
+/** True when any project in the workspace has a report generated by a skill. */
+async function hasSkillReportInOrganization(
+  organizationId: string,
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: reports.id })
+    .from(reports)
+    .innerJoin(projects, eq(reports.projectId, projects.id))
+    .where(
+      and(
+        eq(projects.organizationId, organizationId),
+        isNotNull(reports.skill),
+        ne(reports.skill, ""),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
+}
+
 export const ReportRepository = {
+  getSetup,
   listReports,
+  listReportHistory,
   getReport,
   getReportProjectId,
   getReportHtml,
@@ -270,6 +383,7 @@ export const ReportRepository = {
   findReportByTitle,
   countReports,
   sumReportBytesForOrganization,
+  hasSkillReportInOrganization,
   insertReport,
   updateReportContent,
   deleteReport,

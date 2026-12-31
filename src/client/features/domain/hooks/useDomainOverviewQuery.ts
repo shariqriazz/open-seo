@@ -1,3 +1,4 @@
+import { paidSearchOptions } from "@/client/lib/paidSearchOptions";
 import { useQuery } from "@tanstack/react-query";
 import { getDomainOverview } from "@/serverFunctions/domain";
 import type { ResearchScope } from "@/shared/researchScope";
@@ -13,7 +14,7 @@ export function useDomainOverviewQuery(input: Input) {
   const trimmedDomain = input.domain.trim();
 
   return useQuery({
-    enabled: trimmedDomain !== "",
+    ...paidSearchOptions(trimmedDomain !== ""),
     queryKey: [
       "domain-overview",
       input.projectId,
@@ -33,3 +34,7 @@ export function useDomainOverviewQuery(input: Input) {
     staleTime: 5 * 60_000,
   });
 }
+
+export type DomainOverview = NonNullable<
+  ReturnType<typeof useDomainOverviewQuery>["data"]
+>;

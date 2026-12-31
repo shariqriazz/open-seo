@@ -7,12 +7,17 @@ const mocks = vi.hoisted(() => {
     selectRows: [],
   };
   type GscClientOptions = { userId: string; gscAccountId?: string };
-  type GscSite = { siteUrl: string; permissionLevel: string };
+  type GscSite = {
+    siteUrl: string;
+    permissionLevel: string;
+    platformProperty?: { platform: string; handle?: string };
+  };
   const listSites = vi.fn<(opts: GscClientOptions) => Promise<GscSite[]>>();
   const getUserInfoEmail =
     vi.fn<(opts: GscClientOptions) => Promise<string | null>>();
   const querySearchAnalytics =
     vi.fn<(opts: GscClientOptions) => Promise<never[]>>();
+  const inspectUrl = vi.fn<(url: string) => Promise<object>>();
   const dbSelect = vi.fn(() => ({
     from: vi.fn(() => ({
       where: vi.fn(() => {
@@ -30,10 +35,12 @@ const mocks = vi.hoisted(() => {
     listSites,
     getUserInfoEmail,
     querySearchAnalytics,
+    inspectUrl,
     createGscClient: vi.fn((opts: GscClientOptions) => ({
       listSites: () => listSites(opts),
       getUserInfoEmail: () => getUserInfoEmail(opts),
       querySearchAnalytics: () => querySearchAnalytics(opts),
+      inspectUrl: (_siteUrl: string, url: string) => inspectUrl(url),
     })),
     upsert: vi.fn(),
     getByProjectId: vi.fn(),
@@ -94,6 +101,35 @@ describe("GscService.setSite", () => {
     await GscService.setSite({ ...baseInput, siteUrl: "https://x/" });
     expect(mocks.upsert).toHaveBeenLastCalledWith(
       expect.objectContaining({ connectedAccountEmail: null }),
+    );
+  });
+
+  it("stores platform and handle metadata for verified platform properties", async () => {
+    mocks.listSites.mockResolvedValue([
+      {
+        siteUrl: "sc-creator-profile:youtube.com/channel/UC123",
+        permissionLevel: "siteOwner",
+        platformProperty: { platform: "youtube", handle: "@openseo" },
+      },
+    ]);
+    mocks.getUserInfoEmail.mockResolvedValue("creator@example.com");
+    mocks.upsert.mockResolvedValue({
+      siteUrl: "sc-creator-profile:youtube.com/channel/UC123",
+      platform: "youtube",
+      platformHandle: "@openseo",
+    });
+
+    await GscService.setSite({
+      ...baseInput,
+      siteUrl: "sc-creator-profile:youtube.com/channel/UC123",
+    });
+
+    expect(mocks.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        siteUrl: "sc-creator-profile:youtube.com/channel/UC123",
+        platform: "youtube",
+        platformHandle: "@openseo",
+      }),
     );
   });
 
@@ -309,5 +345,36 @@ describe("GscService.getPerformance", () => {
       rowLimit: 25000,
     });
     expect(result.request.rowLimit).toBe(25000);
+  });
+});
+
+describe("GscService.inspectUrls", () => {
+  it("inspects at most five URLs at a time and keeps input order", async () => {
+    mocks.getByProjectId.mockResolvedValue({
+      siteUrl: "sc-domain:example.com",
+      connectedByUserId: "u1",
+      gscAccountId: null,
+      connectedAccountEmail: null,
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mocks.inspectUrl.mockImplementation(async (url) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      // Later URLs finish first, so results must be placed by index.
+      await new Promise((resolve) =>
+        setTimeout(resolve, 10 - Number(url.at(-1))),
+      );
+      inFlight -= 1;
+      if (url.endsWith("/3")) throw new Error("boom");
+      return { inspectionResultLink: url };
+    });
+    const urls = Array.from({ length: 8 }, (_, i) => `https://x.co/${i}`);
+
+    const { results } = await GscService.inspectUrls({ projectId: "p1", urls });
+
+    expect(maxInFlight).toBe(5);
+    expect(results.map((r) => r.url)).toEqual(urls);
+    expect(results[3]).toMatchObject({ result: null, error: "boom" });
   });
 });

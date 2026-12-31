@@ -14,7 +14,8 @@ const mocks = vi.hoisted(() => ({
   fetchBusinessDataTaskResult: vi.fn(),
   fetchBusinessListingsCategories: vi.fn(),
   fetchLocalSerpTaskResult: vi.fn(),
-  getProjectForOrganization: vi.fn(),
+  getAccessibleProject: vi.fn(),
+  getDistanceUnit: vi.fn(),
   localTaskPost:
     vi.fn<
       (input: {
@@ -40,25 +41,31 @@ vi.mock("@/server/lib/r2-cache", () => ({
   buildCacheKey: async (prefix: string, params: Record<string, unknown>) =>
     `${prefix}:${JSON.stringify(params)}`,
   getCached: mocks.getCached,
+  getCachedStrict: mocks.getCached,
   setCached: mocks.setCached,
 }));
 
 vi.mock("@/server/features/projects/services/ProjectService", () => ({
   ProjectService: {
-    getProjectForOrganization: mocks.getProjectForOrganization,
+    getAccessibleProject: mocks.getAccessibleProject,
   },
+}));
+
+vi.mock("@/server/auth/repositories/AuthRepository", () => ({
+  AuthRepository: { getDistanceUnit: mocks.getDistanceUnit },
 }));
 
 const toolContext = makeToolContext();
 
 beforeEach(() => {
-  mocks.getProjectForOrganization.mockResolvedValue({
+  mocks.getAccessibleProject.mockResolvedValue({
     id: "project_1",
     locationCode: 2840,
     languageCode: "en",
   });
   mocks.getCached.mockResolvedValue(null);
   mocks.setCached.mockResolvedValue(undefined);
+  mocks.getDistanceUnit.mockResolvedValue(null);
 });
 
 describe("get_business_profile", () => {
@@ -271,6 +278,7 @@ describe("get_local_rank_grid", () => {
     vi.useRealTimers();
   });
 
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
   function completeTasks(items: unknown[]) {
     mocks.fetchLocalSerpTaskResult.mockResolvedValue({
       status: "completed",
@@ -285,9 +293,9 @@ describe("get_local_rank_grid", () => {
     );
 
     // 2 km spacing at latitude 40: 0.0180874 deg of latitude, 0.0234532 deg of
-    // longitude. Every point carries a zoom derived from the spacing (13z here)
-    // so each point's viewport spans its neighbours instead of hiding
-    // businesses one grid step east or west. Results map back to points by
+    // longitude. Every point carries a zoom derived from the grid (13z here)
+    // so each point's viewport reaches the center instead of hiding a
+    // business one grid step east or west. Results map back to points by
     // position, so the order is part of the contract.
     expect(mocks.localTaskPost).toHaveBeenCalledTimes(1);
     expect(mocks.localTaskPost).toHaveBeenCalledWith(
@@ -309,10 +317,25 @@ describe("get_local_rank_grid", () => {
     );
   });
 
-  it("ranks by exact cid match and summarizes coverage", async () => {
+  it("zooms a 5x5 grid out far enough for the edge columns to reach the center", async () => {
+    await getLocalRankGridTool.handler(
+      { ...gridArgs, gridSize: 5, spacingKm: 2 },
+      toolContext,
+    );
+
+    // The edge columns are 4 km from the center, past a 13z mobile viewport.
+    const { locationCoordinates } = mocks.localTaskPost.mock.calls[0][0];
+    expect(locationCoordinates).toHaveLength(25);
+    for (const coordinate of locationCoordinates) {
+      expect(coordinate).toMatch(/,12z$/);
+    }
+  });
+
+  it("ranks by exact cid match and summarizes unpaid coverage", async () => {
     completeTasks([
-      { rank_absolute: 1, title: "Other Cafe", cid: "999" },
-      { rank_absolute: 2, title: "Acme Cafe", cid: "123", place_id: "p1" },
+      { is_paid: true, rank_absolute: 1, title: "Sponsor" },
+      { rank_absolute: 2, title: "Other Cafe", cid: "999" },
+      { rank_absolute: 3, title: "Acme Cafe", cid: "123", place_id: "p1" },
     ]);
 
     const result = await getLocalRankGridTool.handler(gridArgs, toolContext);
@@ -334,12 +357,37 @@ describe("get_local_rank_grid", () => {
     );
   });
 
-  it("records each point's result count and top business so nulls are interpretable", async () => {
-    completeTasks([{ rank_absolute: 1, title: "Other Cafe", cid: "999" }]);
+  it("writes distances in miles for a US project when the user has no saved unit", async () => {
+    const result = await getLocalRankGridTool.handler(gridArgs, toolContext);
+
+    expect(result.structuredContent).toMatchObject({ distanceUnit: "mi" });
+    expect(textContent(result)).toContain("1.2 mi between points");
+  });
+
+  it("writes distances in the user's saved unit over the project's market", async () => {
+    mocks.getDistanceUnit.mockResolvedValue("km");
 
     const result = await getLocalRankGridTool.handler(gridArgs, toolContext);
 
-    // The target is absent, but the point still says how contested it was.
+    expect(result.structuredContent).toMatchObject({ distanceUnit: "km" });
+    expect(textContent(result)).toContain("2 km between points");
+  });
+
+  it("ignores an ad-only name match in the rank, result count and top business", async () => {
+    completeTasks([
+      { type: "maps_paid_item", title: "Acme Cafe", rank_absolute: 1 },
+      { rank_absolute: 2, title: "Other Cafe", cid: "999" },
+    ]);
+
+    const result = await getLocalRankGridTool.handler(
+      { ...gridArgs, target: { name: "acme cafe" } },
+      toolContext,
+    );
+
+    expect(result.structuredContent).toMatchObject({
+      summary: { pointsFound: 0, averageRank: null },
+      matchedBusiness: null,
+    });
     expect(result.structuredContent).toHaveProperty(
       "grid.0",
       expect.objectContaining({
@@ -369,6 +417,21 @@ describe("get_local_rank_grid", () => {
 
     expect(result.structuredContent).toMatchObject({
       summary: { pointsFound: 9, averageRank: 4 },
+    });
+  });
+
+  it("never matches by name when a cid is given", async () => {
+    // A similarly named business must not count as the target's rank.
+    completeTasks([{ rank_absolute: 1, title: "Acme Cafe", cid: "999" }]);
+
+    const result = await getLocalRankGridTool.handler(
+      { ...gridArgs, target: { cid: "123", name: "acme cafe" } },
+      toolContext,
+    );
+
+    expect(result.structuredContent).toMatchObject({
+      summary: { pointsFound: 0 },
+      matchedBusiness: null,
     });
   });
 

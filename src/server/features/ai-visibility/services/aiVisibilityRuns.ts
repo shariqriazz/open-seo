@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { sum } from "remeda";
 import {
   AiVisibilityRepository as repo,
   type ConfigurationRows,
@@ -14,36 +15,45 @@ import {
 } from "@/server/billing/subscription";
 import { AppError } from "@/server/lib/errors";
 import { sendCreditsExhaustedEvent } from "@/server/email/onboarding-drip";
-import type { AiRun } from "@/shared/ai-visibility";
+import {
+  aiMoney,
+  aiRunIsQueued,
+  ownBrandName,
+  type AiRun,
+} from "@/shared/ai-visibility";
 import type { RunAiCheckInput } from "@/types/schemas/ai-visibility";
 import { requireConfiguration } from "./aiVisibilityMutation";
 import { aiPromptIsBranded } from "./aiVisibilityMatching";
 import { aiRunView } from "./aiVisibilityResults";
-import { aiCostForAnswers } from "./aiVisibilityCost";
+import { aiCostForAnswers, aiProvider } from "./aiVisibilityCost";
 import { hasDataforseoAccess } from "@/server/lib/provider-access";
-import { startWorkflow } from "@/server/lib/startWorkflow";
+import {
+  isWorkflowActive,
+  readWorkflowStatus,
+  startWorkflow,
+  STUCK_RUN_AFTER_MS,
+  terminateStuckWorkflow,
+} from "@/server/lib/startWorkflow";
 
-const ACTIVE_WORKFLOW_STATUSES = new Set([
-  "queued",
-  "running",
-  "waiting",
-  "waitingForPause",
-  "paused",
-]);
 const STARTUP_GRACE_MS = 60_000;
 
 /**
  * Why an active run's workflow is no longer collecting it, or null while it
- * is. The workflow instance id is the run id, like rank checks.
+ * is. The workflow instance id is the run id, like rank checks. A run active
+ * for too long is stuck, even if its workflow still reports running.
  */
 async function staleRunReason(run: RunRow): Promise<string | null> {
   if (run.status !== "queued" && run.status !== "running") return null;
-  const status = await env.AI_VISIBILITY_WORKFLOW.get(run.id)
-    .then((instance) => instance.status())
-    .catch(() => null);
-  if (status && ACTIVE_WORKFLOW_STATUSES.has(status.status)) return null;
-  if (Date.now() - Date.parse(run.createdAt) < STARTUP_GRACE_MS) return null;
-  if (!status) return AI_ANSWER_FAILURES.stoppedBeforeStart;
+  const status = await readWorkflowStatus(env.AI_VISIBILITY_WORKFLOW, run.id);
+  const ageMs = Date.now() - Date.parse(run.createdAt);
+  // A failed lookup says nothing about the workflow: treat it as still active.
+  if (status === null || (status !== "missing" && isWorkflowActive(status))) {
+    if (ageMs < STUCK_RUN_AFTER_MS) return null;
+    console.warn(`[ai-visibility] ${run.id} workflow stuck`);
+    return AI_ANSWER_FAILURES.stopped;
+  }
+  if (ageMs < STARTUP_GRACE_MS) return null;
+  if (status === "missing") return AI_ANSWER_FAILURES.stoppedBeforeStart;
   console.warn(`[ai-visibility] ${run.id} workflow stopped (${status.status})`);
   return AI_ANSWER_FAILURES.stopped;
 }
@@ -53,7 +63,7 @@ export async function failAiRun(runId: string, error: string) {
   const run = await repo.getRunInternal(runId);
   if (!run || (run.status !== "queued" && run.status !== "running")) return;
   await repo.failPendingObservations(runId, error);
-  await repo.updateRun(runId, {
+  await repo.updateActiveRun(runId, {
     status: "failed",
     completedAt: new Date().toISOString(),
   });
@@ -63,6 +73,8 @@ export async function failAiRun(runId: string, error: string) {
 export async function reconcileAiRun(run: RunRow): Promise<RunRow> {
   const reason = await staleRunReason(run);
   if (!reason) return run;
+  // A stuck instance may still be running: stop it so it posts no more calls.
+  await terminateStuckWorkflow(env.AI_VISIBILITY_WORKFLOW, run.id);
   await failAiRun(run.id, reason);
   return (await repo.getRunInternal(run.id)) ?? run;
 }
@@ -71,7 +83,15 @@ export async function startRun(
   config: ConfigurationRows,
   trigger: RunRow["trigger"],
   billing: BillingCustomerContext,
-  promptIds?: string[],
+  {
+    promptIds,
+    maxCostUsd,
+    onApproved,
+  }: {
+    promptIds?: string[];
+    maxCostUsd?: number;
+    onApproved?: () => Promise<void>;
+  } = {},
 ): Promise<AiRun> {
   if (!(await hasDataforseoAccess()))
     throw new AiVisibilityError(
@@ -94,23 +114,43 @@ export async function startRun(
       "NO_ACTIVE_PROMPTS",
       "Add or unpause prompts before starting a check.",
     );
-  // Hosted checks need credits for every answer before they start, like rank
-  // checks. The tracker says why no check ran, whichever path started it.
-  if (await isHostedServerAuthMode()) {
-    const required = aiCostForAnswers(
-      scope.prompts.flatMap(() => scope.engines),
-      true,
-      trigger === "scheduled" ? "queued" : "live",
-    ).costCredits;
+  const mode = aiRunIsQueued(
+    trigger,
+    scope.prompts.length * scope.engines.length,
+  )
+    ? "queued"
+    : "live";
+  const provider = await aiProvider(scope.engines, config.tracker, mode, {
+    scheduledRun: trigger === "scheduled",
+  });
+  const hosted = await isHostedServerAuthMode();
+  const { costUsd, costCredits: required } = aiCostForAnswers(
+    scope.engines,
+    scope.prompts.length,
+    hosted,
+    mode,
+    provider,
+  );
+  if (
+    maxCostUsd !== undefined &&
+    Math.round(costUsd * 1e6) > Math.round(maxCostUsd * 1e6)
+  )
+    throw new AiVisibilityError(
+      "COST_LIMIT_EXCEEDED",
+      `This check now costs ${aiMoney(costUsd)}, more than the approved maximum. Review the new estimate before running it.`,
+    );
+  await onApproved?.();
+  let balances: number[] | undefined;
+  if (hosted) {
     // getOrCreate: an org's first check can come before its Autumn customer.
     const { id } = await getOrCreateOrganizationCustomer(billing);
     const credits = await getUsageCreditsRemaining(id);
     // Clamp at 0: research setup can overdraw monthly credits, and top-up
     // credits still pay for the check.
-    const available =
-      Math.max(credits.monthlyRemaining, 0) +
-      Math.max(credits.topupRemaining, 0);
-    if (available < required) {
+    balances = [credits.monthlyRemaining, credits.topupRemaining].map((left) =>
+      Math.max(left, 0),
+    );
+    if (sum(balances) < required) {
       await repo.updateTracker(config.tracker.id, {
         lastSkipReason: "INSUFFICIENT_CREDITS",
       });
@@ -121,7 +161,7 @@ export async function startRun(
       );
     }
   }
-  const own = { name: project.name, domain: project.domain };
+  const own = { name: ownBrandName(project), domain: project.domain };
   // Two attempts: once normally, once after failing a stale blocker.
   for (let attempt = 0; attempt < 2; attempt++) {
     const id = crypto.randomUUID();
@@ -142,6 +182,7 @@ export async function startRun(
             runId: id,
             promptId: prompt.id,
             engine,
+            excludeFromMetrics: prompt.excludeFromMetrics,
             branded: aiPromptIsBranded(prompt.text, own),
           })),
         ),
@@ -150,16 +191,16 @@ export async function startRun(
       // The one-active-run index rejected the insert, or it truly failed.
       const blocker = await repo.getActiveRun(config.tracker.id);
       if (!blocker) throw error;
-      if (attempt === 0 && (await staleRunReason(blocker))) {
-        await reconcileAiRun(blocker);
+      if (attempt === 0 && (await reconcileAiRun(blocker)).status === "failed")
         continue;
-      }
       throw new AiVisibilityError(
         "RUN_IN_PROGRESS",
         "A check is already collecting answers. Read that run instead of starting another; this check was not started or charged.",
         blocker.id,
       );
     }
+    // A check is now running, so whatever stopped the last one is over.
+    await repo.updateTracker(config.tracker.id, { lastSkipReason: null });
     try {
       await startWorkflow(
         env.AI_VISIBILITY_WORKFLOW,
@@ -168,6 +209,8 @@ export async function startRun(
           // Only the billing fields: the request context is not serializable.
           params: {
             runId: id,
+            ...(provider === "cloro" ? { provider } : {}),
+            balances,
             customer: {
               organizationId: billing.organizationId,
               userId: billing.userId,
@@ -195,19 +238,7 @@ export async function runCheck(
   billing: BillingCustomerContext,
 ): Promise<AiRun> {
   const config = await requireConfiguration(input.projectId);
-  const scope = aiScope(config, input.promptIds);
-  // Price the check now and refuse it above what the user approved.
-  const { costUsd } = aiCostForAnswers(
-    scope.prompts.flatMap(() => scope.engines),
-    await isHostedServerAuthMode(),
-    "live",
-  );
-  if (Math.round(costUsd * 1e6) > Math.round(input.maxCostUsd * 1e6))
-    throw new AiVisibilityError(
-      "COST_LIMIT_EXCEEDED",
-      `This check now costs $${costUsd.toFixed(4)}, more than the approved maximum. Review the new estimate before running it.`,
-    );
-  return startRun(config, "manual", billing, input.promptIds);
+  return startRun(config, "manual", billing, input);
 }
 
 export async function getRun(input: {
@@ -221,5 +252,5 @@ export async function getRun(input: {
       "This run is not available in the selected project.",
     );
   const run = await reconcileAiRun(found);
-  return aiRunView(run, await repo.getObservationStatuses([run.id]));
+  return aiRunView(run, await repo.countOutcomes([run.id]));
 }

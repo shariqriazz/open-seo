@@ -98,10 +98,73 @@ it("profiles only the summary and history for the overview and reuses cache on r
   expect(second).toEqual(first);
 });
 
+it("ends the trend with today's summary totals when subdomains are included", async () => {
+  vi.useFakeTimers({ now: new Date("2026-11-19T18:00:00Z") });
+  mockTarget({ scope: "subdomains", includeSubdomains: true });
+  backlinksSummaryMock.mockResolvedValue({
+    backlinks: 1636,
+    referring_domains: 161,
+    rank: 40,
+  });
+  backlinksHistoryMock.mockResolvedValue([
+    { date: "2026-10-31", backlinks: 786, referring_domains: 120, rank: 35 },
+  ]);
+
+  const { overview } = await service.profileOverview(
+    { target: "example.com" },
+    billingCustomer,
+  );
+  vi.useRealTimers();
+
+  expect(overview.trends).toEqual([
+    { date: "2026-10-31", backlinks: 786, referringDomains: 120, rank: 35 },
+    { date: "2026-11-19", backlinks: 1636, referringDomains: 161, rank: 40 },
+  ]);
+});
+
+it("shows a subdomain's summary without trends when its history fails", async () => {
+  mockTarget({ apiTarget: "health.oregonstate.edu" });
+  backlinksSummaryMock.mockResolvedValue({ backlinks: 1200 });
+  backlinksHistoryMock.mockRejectedValue(new Error("history unavailable"));
+
+  const { overview } = await service.profileOverview(
+    { target: "health.oregonstate.edu" },
+    billingCustomer,
+  );
+
+  expect(overview.summary.backlinks).toBe(1200);
+  expect(overview.trends).toEqual([]);
+});
+
+it("keeps lost and live results separate for the same page and authority range", async () => {
+  mockTarget();
+  backlinksRowsMock.mockResolvedValue({ items: [], totalCount: 0 });
+  const input = {
+    ...pageInputDefaults,
+    target: "example.com",
+    sortField: "pageAuthority",
+    filters: { minPageAuthority: 35 },
+  } as const;
+  await service.profileBacklinksPage(input, billingCustomer);
+  await service.profileBacklinksPage(
+    { ...input, status: "lost" },
+    billingCustomer,
+  );
+  expect(backlinksRowsMock).toHaveBeenCalledWith(
+    expect.objectContaining({
+      status: "lost",
+      orderBy: ["page_from_rank,desc"],
+      filters: [["page_from_rank", ">=", 35]],
+    }),
+  );
+});
+
 it("profiles backlink rows per page with offset and total count", async () => {
   mockTarget();
   backlinksRowsMock.mockResolvedValue({
-    items: [{ url_from: "https://source.example/post" }],
+    items: Array.from({ length: pageInputDefaults.pageSize }, () => ({
+      url_from: "https://source.example/post",
+    })),
     totalCount: 450,
   });
 
@@ -129,10 +192,48 @@ it("profiles backlink rows per page with offset and total count", async () => {
       filters: [["url_from", "ilike", "%blog%"]],
     }),
   );
-  expect(result.rows).toHaveLength(1);
+  expect(result.rows).toHaveLength(100);
   expect(result.totalCount).toBe(450);
   expect(result.hasMore).toBe(true);
   expect(result.page).toBe(2);
+});
+
+it("stops paging when a short or empty page disagrees with an inflated totalCount", async () => {
+  mockTarget();
+  const base = {
+    ...pageInputDefaults,
+    target: "example.com",
+    pageSize: 200,
+    sortField: "domainRank",
+    mode: "one_per_domain",
+  } as const;
+
+  // DataForSEO one_per_domain can report total_count > actual rows returned.
+  backlinksRowsMock.mockResolvedValueOnce({
+    items: Array.from({ length: 196 }, () => ({
+      url_from: "https://source.example/post",
+    })),
+    totalCount: 208,
+  });
+  const page1 = await service.profileBacklinksPage(
+    { ...base, page: 1 },
+    billingCustomer,
+  );
+  expect(page1.hasMore).toBe(false);
+  expect(page1.totalCount).toBe(196);
+
+  // Requesting page 2 directly still must not claim more pages exist, while
+  // keeping the provider's totalCount since the true end wasn't observed.
+  backlinksRowsMock.mockResolvedValueOnce({
+    items: [],
+    totalCount: 208,
+  });
+  const page2 = await service.profileBacklinksPage(
+    { ...base, page: 2 },
+    billingCustomer,
+  );
+  expect(page2.hasMore).toBe(false);
+  expect(page2.totalCount).toBe(208);
 });
 
 it("does not fall back to target spam score for referring domains", async () => {

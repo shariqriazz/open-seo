@@ -1,20 +1,12 @@
-import { waitUntil } from "cloudflare:workers";
-import {
-  type CreditFeature,
-  mapDataforseoPathToCreditFeature,
-} from "@/shared/billing-credit-features";
-import { creditsForProviderUsd } from "@/shared/billing";
-import {
-  getOrCreateOrganizationCustomer,
-  reserveUsageCredits,
-  settleUsageCredits,
-} from "@/server/billing/subscription";
+import type { CreditFeature } from "@/shared/billing-credit-features";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import {
-  DataforseoChargedTaskError,
-  type DataforseoApiCallCost,
-  type DataforseoApiResponse,
-} from "@/server/lib/dataforseo/envelope";
+  meterProviderCalls,
+  postSearchBatch,
+  type ResearchMeter,
+  type SearchHold,
+} from "@/server/billing/search";
+import type { DataforseoApiResponse } from "@/server/lib/dataforseo/envelope";
 import { dataforseoPricing } from "@/server/lib/dataforseo/pricing";
 import {
   fetchBusinessListingsSearch,
@@ -45,56 +37,60 @@ import {
   fetchAdsSearchVolume,
 } from "@/server/lib/dataforseo/google-ads";
 import {
-  fetchLiveSerp,
   fetchLocalSerp,
-  fetchRankCheckSerp,
+  postGoogleJobsTask,
+  postLocalRankCheckTasks,
   postLocalSerpTasks,
+  postSerpTask,
+  type SerpTaskQuery,
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
 import { fetchLighthouseResult } from "@/server/lib/dataforseo/lighthouse";
-import {
-  fetchLlmAggregatedMetrics,
-  fetchLlmCrossAggregatedMetrics,
-  fetchLlmMentionsSearch,
-  fetchLlmResponse,
-  fetchLlmTopPages,
-} from "@/server/lib/dataforseo/ai";
+import { resolveGotoUrls } from "@/server/lib/dataforseo/appendix";
+import { fetchLlmResponse } from "@/server/lib/dataforseo/ai";
 import {
   fetchAiTrackingLiveAnswer,
   postAiTrackingTasks,
 } from "@/server/lib/dataforseo/ai-tracking";
-import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
-import { AppError } from "@/server/lib/errors";
-
-export { mapDataforseoPathToCreditFeature };
+import { inDataforseoSlot } from "@/server/lib/dataforseo/request-slots";
 
 /**
  * Wraps a section fetcher with billing metering. Each entry on the client is
- * `meter(customer, fetchX, dataforseoPricing.section.x, defaultFeature?)`,
+ * `meter(customer, fetchX, dataforseoPricing.section.x, defaultFeature)`,
  * which returns a function with the fetcher's own input type and resolves to
  * its unwrapped `.data`.
  *
  * `estimateRawUsd` is required: it is the upper bound reserved before the
  * call, so an entry cannot be added without a price (see pricing.ts).
  *
- * `defaultFeature` is the fallback credit feature; a caller can override it per
- * call by passing `creditFeature` in the input (e.g. an MCP tool attributing
- * spend to its own feature). The extra field is ignored by the fetchers, which
- * read named fields rather than spreading the input.
+ * `defaultFeature` goes on the hold: Autumn keeps the hold and its settle as
+ * separate events, so a feature set only at settle reads as "Other". Callers
+ * can override it with `creditFeature` in the input (fetchers ignore it).
  */
 function meter<I, T>(
   customer: BillingCustomerContext,
   fetcher: (input: I) => Promise<DataforseoApiResponse<T>>,
   estimateRawUsd: (input: I) => number,
-  defaultFeature?: CreditFeature,
+  defaultFeature: CreditFeature,
 ): (input: I & { creditFeature?: CreditFeature }) => Promise<T> {
-  return (input) =>
-    meterDataforseoCall(
-      customer,
-      () => fetcher(input),
-      creditsForProviderUsd(estimateRawUsd(input)),
-      input.creditFeature ?? defaultFeature,
+  return async function meterDataforseoCall(input) {
+    // Leave a connection for settles. Batch calls have their own concurrency limits.
+    const [result] = await meterProviderCalls(
+      {
+        customer,
+        provider: "dataforseo",
+        creditFeature: input.creditFeature ?? defaultFeature,
+      },
+      [
+        {
+          execute: () => inDataforseoSlot(() => fetcher(input)),
+          estimatedUsd: estimateRawUsd(input),
+        },
+      ],
     );
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  };
 }
 
 export function createDataforseoClient(customer: BillingCustomerContext) {
@@ -138,26 +134,31 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchBacklinksSummary,
         dataforseoPricing.backlinks.summary,
+        "backlinks",
       ),
       rows: meter(
         customer,
         fetchBacklinksRows,
         dataforseoPricing.backlinks.rows,
+        "backlinks",
       ),
       referringDomains: meter(
         customer,
         fetchReferringDomains,
         dataforseoPricing.backlinks.referringDomains,
+        "backlinks",
       ),
       domainPages: meter(
         customer,
         fetchDomainPagesSummary,
         dataforseoPricing.backlinks.domainPages,
+        "backlinks",
       ),
       history: meter(
         customer,
         fetchBacklinksHistory,
         dataforseoPricing.backlinks.history,
+        "backlinks",
       ),
     },
     keywords: {
@@ -165,27 +166,32 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchRelatedKeywords,
         dataforseoPricing.keywords.related,
+        "keyword_research",
       ),
       suggestions: meter(
         customer,
         fetchKeywordSuggestions,
         dataforseoPricing.keywords.suggestions,
+        "keyword_research",
       ),
       ideas: meter(
         customer,
         fetchKeywordIdeas,
         dataforseoPricing.keywords.ideas,
+        "keyword_research",
       ),
       // Google Ads endpoints for countries Labs doesn't support.
       adsIdeas: meter(
         customer,
         fetchAdsKeywordIdeas,
         dataforseoPricing.keywords.adsIdeas,
+        "keyword_research",
       ),
       adsSearchVolume: meter(
         customer,
         fetchAdsSearchVolume,
         dataforseoPricing.keywords.adsSearchVolume,
+        "keyword_research",
       ),
     },
     domain: {
@@ -193,31 +199,50 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchDomainRankOverview,
         dataforseoPricing.domain.rankOverview,
+        "domain_overview",
       ),
       rankedKeywords: meter(
         customer,
         fetchRankedKeywords,
         dataforseoPricing.domain.rankedKeywords,
+        "domain_overview",
       ),
       relevantPages: meter(
         customer,
         fetchRelevantPages,
         dataforseoPricing.domain.relevantPages,
+        "domain_overview",
       ),
     },
     serp: {
-      live: meter(customer, fetchLiveSerp, dataforseoPricing.serp.live),
-      // A rank check batch shares one credit hold and one settle across its
-      // live calls (see meterDataforseoCalls). Resolves per call, in order.
-      rankCheckBatch: (inputs: Parameters<typeof fetchRankCheckSerp>[0][]) =>
-        meterDataforseoCalls(
-          customer,
-          inputs.map((input) => () => fetchRankCheckSerp(input)),
-          inputs.map((input) =>
-            creditsForProviderUsd(dataforseoPricing.serp.rankCheck(input)),
-          ),
-          "rank_tracking",
+      // Posts each query's search; one credit hold covers the batch, and each
+      // query is placed and refused as its own hold would be (see
+      // meterProviderCalls). DataForSEO bills task_post, collection is free.
+      // Resolves per query, in order.
+      taskPostBatch: (
+        inputs: SerpTaskQuery[],
+        onBilled?: (costUsd: number) => void,
+      ) =>
+        meterProviderCalls(
+          {
+            customer,
+            provider: "dataforseo",
+            creditFeature: "keyword_research",
+          },
+          inputs.map((input) => ({
+            execute: () => postSerpTask(input),
+            estimatedUsd: dataforseoPricing.serp.taskPost(input),
+          })),
+          onBilled,
         ),
+      // Posts one Google Jobs search; DataForSEO bills task_post, collection
+      // is free.
+      googleJobsTaskPost: meter(
+        customer,
+        postGoogleJobsTask,
+        dataforseoPricing.serp.googleJobsTaskPost,
+        "keyword_research",
+      ),
       // Posts up to 100 queued rank check tasks; one metered charge covers the
       // whole batch (DataForSEO bills task_post at post time, collection is
       // free).
@@ -225,6 +250,14 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         postRankCheckTasks,
         dataforseoPricing.serp.rankCheckTaskPost,
+        "rank_tracking",
+      ),
+      // Replaces a rank check's google.com/goto result URLs with the pages
+      // they lead to; billed per request of up to 100 URLs.
+      gotoUrls: meter(
+        customer,
+        resolveGotoUrls,
+        dataforseoPricing.serp.gotoUrls,
         "rank_tracking",
       ),
       local: meter(
@@ -236,13 +269,12 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
       // Live Maps searches for a Local SEO check, one per grid point; one
       // credit hold covers the batch.
       localBatch: (inputs: Parameters<typeof fetchLocalSerp>[0][]) =>
-        meterDataforseoCalls(
-          customer,
-          inputs.map((input) => () => fetchLocalSerp(input)),
-          inputs.map((input) =>
-            creditsForProviderUsd(dataforseoPricing.serp.local(input)),
-          ),
-          "local_seo",
+        meterProviderCalls(
+          { customer, provider: "dataforseo", creditFeature: "local_seo" },
+          inputs.map((input) => ({
+            execute: () => fetchLocalSerp(input),
+            estimatedUsd: dataforseoPricing.serp.local(input),
+          })),
         ),
       // One queued Maps task per rank grid point; one metered charge covers
       // them all (DataForSEO bills task_post, collection is free).
@@ -250,6 +282,14 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         postLocalSerpTasks,
         dataforseoPricing.serp.localTaskPost,
+        "local_seo",
+      ),
+      // Standard-queue Maps tasks for scheduled local rank checks (up to 100
+      // per batch; billed at task_post, collection is free).
+      localRankCheckTaskPost: meter(
+        customer,
+        postLocalRankCheckTasks,
+        dataforseoPricing.serp.localRankCheckTaskPost,
         "local_seo",
       ),
     },
@@ -267,6 +307,7 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchSerpCompetitors,
         dataforseoPricing.labs.serpCompetitors,
+        "keyword_research",
       ),
     },
     lighthouse: {
@@ -274,168 +315,48 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchLighthouseResult,
         dataforseoPricing.lighthouse.live,
+        "site_audit",
       ),
     },
     aiSearch: {
-      mentionsSearch: meter(
-        customer,
-        fetchLlmMentionsSearch,
-        dataforseoPricing.aiSearch.mentionsSearch,
-      ),
-      aggregatedMetrics: meter(
-        customer,
-        fetchLlmAggregatedMetrics,
-        dataforseoPricing.aiSearch.aggregatedMetrics,
-      ),
-      topPages: meter(
-        customer,
-        fetchLlmTopPages,
-        dataforseoPricing.aiSearch.topPages,
-      ),
-      crossAggregatedMetrics: meter(
-        customer,
-        fetchLlmCrossAggregatedMetrics,
-        dataforseoPricing.aiSearch.crossAggregatedMetrics,
-      ),
       llmResponse: meter(
         customer,
         fetchLlmResponse,
         dataforseoPricing.aiSearch.llmResponse,
-      ),
-      // Posts up to 100 tracked prompts for one engine; one metered charge
-      // covers the batch (DataForSEO bills task_post, collection is free).
-      trackingTaskPost: meter(
-        customer,
-        postAiTrackingTasks,
-        dataforseoPricing.aiSearch.trackingTaskPost,
         "ai_prompt_responses",
       ),
+      // DataForSEO charges at task_post. Settle the batch once with the
+      // reported costs of the initial submission and any free-item retries.
+      trackingTaskPost: (
+        input: Parameters<typeof postAiTrackingTasks>[0] & {
+          reservation?: SearchHold;
+        },
+      ) =>
+        postSearchBatch({
+          customer,
+          provider: "dataforseo",
+          creditFeature: "ai_prompt_responses",
+          estimatedUsd: dataforseoPricing.aiSearch.trackingTaskPost(input),
+          execute: () => postAiTrackingTasks(input),
+          reservation: input.reservation,
+        }),
       // A manual run's live answers share one credit hold and one settle (see
-      // meterDataforseoCalls). Resolves per call, in order.
+      // meterProviderCalls). Resolves per call, in order.
       trackingLiveBatch: (
         inputs: Parameters<typeof fetchAiTrackingLiveAnswer>[0][],
+        research?: ResearchMeter,
       ) =>
-        meterDataforseoCalls(
-          customer,
-          inputs.map((input) => () => fetchAiTrackingLiveAnswer(input)),
-          inputs.map((input) =>
-            creditsForProviderUsd(
-              dataforseoPricing.aiSearch.trackingLive(input),
-            ),
-          ),
-          "ai_prompt_responses",
+        meterProviderCalls(
+          research ?? {
+            customer,
+            provider: "dataforseo",
+            creditFeature: "ai_prompt_responses",
+          },
+          inputs.map((input) => ({
+            execute: () => fetchAiTrackingLiveAnswer(input),
+            estimatedUsd: dataforseoPricing.aiSearch.trackingLive(input),
+          })),
         ),
     },
   } as const;
-}
-
-/**
- * The one seam every DataForSEO charge passes through (hosted mode only).
- * Order: reserve the estimate on the org's credits -> provider calls -> settle
- * the hold on their real cost. The hold is atomic in Autumn, so concurrent
- * calls cannot all pass on one stale balance reading.
- *
- * A batch of calls shares one hold and one settle per credit pool it draws
- * on, with each call placed and refused as its own hold would be (see
- * reserveUsageCredits): holding and settling per call sent up to 40 Autumn
- * requests per rank check batch, and enough of them hit the SDK's timeout to
- * drop charges.
- */
-async function meterDataforseoCalls<T>(
-  customer: BillingCustomerContext,
-  executes: Array<() => Promise<DataforseoApiResponse<T>>>,
-  callCredits: number[],
-  creditFeature?: CreditFeature,
-): Promise<PromiseSettledResult<T>[]> {
-  if (executes.length === 0) return [];
-  const isHostedMode = await isHostedServerAuthMode();
-
-  if (!isHostedMode) {
-    return Promise.allSettled(
-      executes.map(async (execute) => (await execute()).data),
-    );
-  }
-
-  const billingCustomer = await getOrCreateOrganizationCustomer(customer);
-  const { holds, refusedCalls } = await reserveUsageCredits({
-    customer,
-    customerId: billingCustomer.id,
-    callCredits,
-    creditFeature,
-  });
-
-  const work = (async () => {
-    const billed: Array<DataforseoApiCallCost | null> = executes.map(
-      () => null,
-    );
-    const settled = await Promise.allSettled(
-      executes.map(async (execute, index) => {
-        if (refusedCalls.includes(index)) {
-          throw new AppError("INSUFFICIENT_CREDITS");
-        }
-        try {
-          const result = await execute();
-          billed[index] = result.billing;
-          return result.data;
-        } catch (error) {
-          // Transport / auth / upstream failure: nothing was billed.
-          if (!(error instanceof DataforseoChargedTaskError)) throw error;
-          // A malformed request (DataForSEO "Invalid Field: ...") that
-          // DataForSEO did not bill returns no value to the customer, so don't
-          // charge — surface it as a non-reportable VALIDATION_ERROR. If
-          // DataForSEO still billed us (costUsd > 0), charge that cost so the
-          // spend stays metered and visible instead of silently eaten.
-          if (error.isInvalidField && error.billing.costUsd <= 0) {
-            throw new AppError("VALIDATION_ERROR", error.message);
-          }
-          billed[index] = error.billing;
-          throw error;
-        }
-      }),
-    );
-
-    for (const hold of holds) {
-      const costs = hold.callIndexes
-        .map((index) => billed[index])
-        .filter((cost) => cost !== null);
-      await settleUsageCredits({
-        customer,
-        hold,
-        creditFeature:
-          creditFeature ??
-          (costs.length > 0
-            ? mapDataforseoPathToCreditFeature(costs[0].path)
-            : undefined),
-        costs,
-      });
-    }
-    return settled;
-  })();
-
-  // Register the calls + settle with the request: workerd cancels pending I/O
-  // once the client goes away, and a hold that never settles would let a
-  // disconnect-after-dispatch skip the deduction. The rejection is handled by
-  // the await below; the background handle only keeps the chain alive.
-  try {
-    waitUntil(work.catch(() => undefined));
-  } catch {
-    // No request context (Workflow step, tests): the await below runs it.
-  }
-  return await work;
-}
-
-async function meterDataforseoCall<T>(
-  customer: BillingCustomerContext,
-  execute: () => Promise<DataforseoApiResponse<T>>,
-  estimatedCredits: number,
-  creditFeature?: CreditFeature,
-): Promise<T> {
-  const [result] = await meterDataforseoCalls(
-    customer,
-    [execute],
-    [estimatedCredits],
-    creditFeature,
-  );
-  if (result.status === "rejected") throw result.reason;
-  return result.value;
 }

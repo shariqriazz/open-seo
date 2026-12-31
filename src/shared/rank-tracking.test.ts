@@ -1,49 +1,52 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { computeNextCheckAt, estimateRankCheckCredits } from "./rank-tracking";
+import {
+  computeNextCheckAt,
+  estimateRankCheckCredits,
+  isScheduledCheckQueued,
+  keywordLimitMessage,
+  keywordsPerConfigForPlan,
+} from "./rank-tracking";
+
+describe("rank tracking keyword limits", () => {
+  it.each([
+    [
+      "base-plan",
+      "This tracker is at its limit of 1,000 keywords. The Pro plan allows 2,500 per tracker and the Max plan 5,000.",
+    ],
+    [
+      "pro-plan",
+      "This tracker is at its limit of 2,500 keywords. The Max plan allows 5,000 per tracker.",
+    ],
+    ["agency-plan", "This tracker is at its limit of 5,000 keywords."],
+  ])("tells a full tracker on %s which plans allow more", (planId, message) => {
+    expect(keywordLimitMessage(keywordsPerConfigForPlan(planId))).toBe(message);
+  });
+});
 
 describe("rank tracking cost estimates", () => {
   it.each([
     {
-      method: "live" as const,
-      keywordCount: 4,
-      devices: "desktop" as const,
-      depth: 10,
-      costUsd: 0.01638,
-      costCredits: 20,
-    },
-    {
-      method: "live" as const,
-      keywordCount: 1000,
-      devices: "both" as const,
-      depth: 40,
-      costUsd: 26.624,
-      costCredits: 28_000,
-    },
-    {
-      method: "queued" as const,
       keywordCount: 104,
       devices: "desktop" as const,
       depth: 10,
-      costUsd: 0.23961,
-      costCredits: 243,
+      costUsd: 0.327,
+      costCredits: 327,
     },
     {
-      method: "queued" as const,
       keywordCount: 1000,
       devices: "both" as const,
       depth: 40,
-      costUsd: 14.976,
-      costCredits: 15_000,
+      costUsd: 13.129,
+      costCredits: 13_129,
     },
   ])(
-    "matches per-call billing for a $method check plus two queued retries",
-    ({ keywordCount, devices, depth, method, costUsd, costCredits }) => {
+    "covers split retries and URL conversion for $keywordCount keywords",
+    ({ keywordCount, devices, depth, costUsd, costCredits }) => {
       expect(
         estimateRankCheckCredits(
           Array.from({ length: keywordCount }, (_, i) => `kw ${i}`),
           devices,
           depth,
-          method,
         ),
       ).toEqual({ costUsd, costCredits });
     },
@@ -168,5 +171,36 @@ describe("rank tracking schedules", () => {
     expect(computeNextCheckAt("monthly", kolkata)).toBe(
       "2026-03-30T19:30:00.000Z",
     );
+  });
+});
+
+describe("queued scheduled checks", () => {
+  const now = Date.parse("2026-12-14T09:00:00.000Z");
+  const due = {
+    isActive: true,
+    scheduleInterval: "weekly",
+    nextCheckAt: "2026-12-14T08:30:00.000Z",
+    lastSkipReason: null,
+  } as const;
+
+  it("is queued once a check is 15 minutes past its time and hasn't started", () => {
+    expect(isScheduledCheckQueued(due, false, now)).toBe(true);
+    // Between two scheduler ticks a due check hasn't been picked up yet.
+    expect(
+      isScheduledCheckQueued(
+        { ...due, nextCheckAt: "2026-12-14T08:50:00.000Z" },
+        false,
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["is running", due, true],
+    ["was skipped", { ...due, lastSkipReason: "plan_required" }, false],
+    ["is manual", { ...due, scheduleInterval: "manual" }, false],
+    ["is archived", { ...due, isActive: false }, false],
+  ] as const)("isn't queued when the tracker %s", (_case, tracker, running) => {
+    expect(isScheduledCheckQueued(tracker, running, now)).toBe(false);
   });
 });

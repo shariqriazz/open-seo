@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_KEYWORDS_PER_CONFIG } from "@/shared/rank-tracking";
 import { RankTrackingService } from "@/server/features/rank-tracking/services/RankTrackingService";
 import { buildProjectMeta } from "@/server/mcp/context";
 import { mcpResponse } from "@/server/mcp/formatters";
@@ -16,17 +17,17 @@ const inputSchema = {
     .number()
     .int()
     .min(0)
-    .max(1000)
+    .max(MAX_KEYWORDS_PER_CONFIG)
     .optional()
     .describe(
       "Number of keywords you plan to add, priced as plain keywords. Prefer additionalKeywords when you know them.",
     ),
   additionalKeywords: z
     .array(z.string())
-    .max(1000)
+    .max(MAX_KEYWORDS_PER_CONFIG)
     .optional()
     .describe(
-      "Keywords you plan to add. Include these before adding to a scheduled tracker so the response projects its recurring per-check and monthly cost; keywords with search operators such as site: cost 5x. Overrides additionalKeywordCount.",
+      "Keywords you plan to add. Include these before adding to a scheduled tracker so the response projects its recurring per-check and monthly cost; search operators such as site: can cost up to 5x as much. Overrides additionalKeywordCount.",
     ),
 } as const;
 
@@ -37,7 +38,7 @@ export const estimateRankTrackerCostTool = {
   config: {
     title: "Estimate rank tracker cost",
     description:
-      "Estimate rank tracker cost without spending credits or starting a check. Each estimate is the most a check can cost: it includes up to two queued retries of every keyword/device check, which run only for checks that error or read as lost, so most checks cost less. The live estimate covers one explicit run_rank_tracker check. For a scheduled tracker, the response also includes the queued per-check and approximate monthly recurring cost. Pass additionalKeywords before adding keywords to project the post-add cost.",
+      "Estimate the next manual rank check without starting it. The price includes up to two reads per keyword and device and resolving Google redirects. Scheduled checks can use a different provider, so their estimate covers the highest eligible rate. Pass additionalKeywords to include planned keywords. After approval, use costCredits for run_rank_tracker and scheduledEstimate.costCredits for scheduled keyword additions or schedule changes.",
     inputSchema,
     outputSchema: z
       .object({
@@ -47,7 +48,6 @@ export const estimateRankTrackerCostTool = {
         keywordCount: z.number(),
         devicesCount: z.number(),
         totalChecks: z.number(),
-        method: z.literal("live"),
         existingKeywordCount: z.number(),
         additionalKeywordCount: z.number(),
         scheduledEstimate: z
@@ -73,12 +73,13 @@ export const estimateRankTrackerCostTool = {
     const estimate = await RankTrackingService.estimateCost(
       args.trackerId,
       args.projectId,
+      context.billing.organizationId,
       // A bare count has no keyword text, so it prices as plain keywords.
       args.additionalKeywords ??
         Array<string>(args.additionalKeywordCount ?? 0).fill(""),
     );
     return mcpResponse({
-      text: `One live check for tracker ${args.trackerId} costs at most $${estimate.costUsd.toFixed(4)} (${estimate.costCredits} credits, including retries): ${estimate.keywordCount} keyword${estimate.keywordCount === 1 ? "" : "s"} × ${estimate.devicesCount} device${estimate.devicesCount === 1 ? "" : "s"} = ${estimate.totalChecks} SERP checks.${estimate.additionalKeywordCount > 0 ? ` This projects ${estimate.additionalKeywordCount} additional keyword${estimate.additionalKeywordCount === 1 ? "" : "s"}.` : ""}${estimate.scheduledEstimate ? ` Its ${estimate.scheduledEstimate.scheduleInterval} queued checks cost at most $${estimate.scheduledEstimate.costUsd.toFixed(4)} (${estimate.scheduledEstimate.costCredits} credits) each, or up to about $${estimate.scheduledEstimate.monthlyCostUsd.toFixed(4)} (${estimate.scheduledEstimate.monthlyCostCredits} credits) per month. Use the per-check estimate as maxEstimatedScheduledCheckCredits when adding keywords.` : ""} No check was started.`,
+      text: `The next manual check for tracker ${args.trackerId} costs at most $${estimate.costUsd.toFixed(4)} (${estimate.costCredits} credits, including retries and resolving Google redirects) for ${estimate.keywordCount} keyword${estimate.keywordCount === 1 ? "" : "s"} × ${estimate.devicesCount} device${estimate.devicesCount === 1 ? "" : "s"} = ${estimate.totalChecks} SERP checks.${estimate.additionalKeywordCount > 0 ? ` This projects ${estimate.additionalKeywordCount} additional keyword${estimate.additionalKeywordCount === 1 ? "" : "s"}.` : ""}${estimate.scheduledEstimate ? ` Its ${estimate.scheduledEstimate.scheduleInterval} checks cost at most $${estimate.scheduledEstimate.costUsd.toFixed(4)} (${estimate.scheduledEstimate.costCredits} credits) each, or up to about $${estimate.scheduledEstimate.monthlyCostUsd.toFixed(4)} (${estimate.scheduledEstimate.monthlyCostCredits} credits) per month. Use the scheduled per-check estimate as maxEstimatedScheduledCheckCredits when adding keywords.` : ""} No check was started.`,
       meta: buildProjectMeta(
         context,
         args.projectId,

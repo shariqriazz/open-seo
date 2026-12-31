@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/server";
 import { AiVisibilityError } from "@/server/features/ai-visibility/services/aiVisibilityErrors";
-import { buildSamMcpTools } from "@/server/features/sam/samChatTools";
 import { createOpenSeoMcpServer } from "@/server/mcp/server";
 import * as definitions from "./ai-visibility-tools";
 import { makeToolContext, textContent } from "./tool-test-support";
@@ -11,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   authorize: vi.fn(),
   service: {
     getTracker: vi.fn(),
+    researchPrompts: vi.fn(),
     saveTracker: vi.fn(),
     estimateCost: vi.fn(),
     setSchedule: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock("cloudflare:workers", () => ({
   },
 }));
 vi.mock("@/server/features/projects/services/ProjectService", () => ({
-  ProjectService: { getProjectForOrganization: mocks.authorize },
+  ProjectService: { getAccessibleProject: mocks.authorize },
 }));
 vi.mock("@/server/features/ai-visibility/services/AiVisibilityService", () => ({
   AiVisibilityService: mocks.service,
@@ -60,9 +60,9 @@ const run = {
   createdAt: "2026-09-05T00:00:00Z",
   completedAt: null,
   pollAfterSeconds: 30,
+  failureNotice: null,
 };
 beforeEach(() => {
-  vi.clearAllMocks();
   mocks.authorize.mockResolvedValue({ id: projectId, domain: "example.com" });
   mocks.service.getTracker.mockResolvedValue(state);
   mocks.service.getRun.mockResolvedValue(run);
@@ -70,55 +70,17 @@ beforeEach(() => {
 });
 
 describe("AI visibility assistant tools", () => {
-  it("registers the same tools in MCP and SAM and hides SAM's project argument", () => {
+  it("registers the AI visibility tools in MCP", () => {
     const register = vi.spyOn(McpServer.prototype, "registerTool");
     createOpenSeoMcpServer({ openSeoAuth: context.auth });
-    const sam = buildSamMcpTools(context.auth, {
-      id: projectId,
-      domain: "example.com",
-    });
     const tools = Object.values(definitions);
     for (const tool of tools) {
       expect(register.mock.calls.some(([name]) => name === tool.name)).toBe(
         true,
       );
-      expect(sam[tool.name]).toBeDefined();
-      const schema = sam[tool.name]?.inputSchema;
-      expect(schema).toBeInstanceOf(z.ZodObject);
-      if (schema instanceof z.ZodObject)
-        expect(schema.shape).not.toHaveProperty("projectId");
     }
     register.mockRestore();
   });
-  it.each(["get_ai_visibility_results", "get_ai_visibility_sources"])(
-    "lets SAM express one run-wide %s call with null filters",
-    async (name) => {
-      const sam = buildSamMcpTools(context.auth, {
-        id: projectId,
-        domain: "example.com",
-      });
-      const schema = sam[name]?.inputSchema;
-      if (!(schema instanceof z.ZodObject))
-        throw new Error("Missing SAM object schema");
-      const filters = {
-        runId: null,
-        topic: null,
-        engines: null,
-        promptId: null,
-        cursor: null,
-      };
-      expect(schema.parse(filters)).toMatchObject(filters);
-      expect(schema.shape).not.toHaveProperty("projectId");
-      const jsonSchema = z.toJSONSchema(schema, { io: "input" });
-      expect(JSON.stringify(jsonSchema.properties?.engines)).toContain(
-        '"type":"null"',
-      );
-      expect(JSON.stringify(jsonSchema.properties?.topic)).toContain(
-        "Omit or null for all topics",
-      );
-      expect(sam[name]?.description).toContain("one run-wide call");
-    },
-  );
   it("returns a typed empty setup and useful link without collecting", async () => {
     const result = await definitions.getAiVisibilityTrackerTool.handler(
       { projectId },
@@ -165,8 +127,26 @@ describe("AI visibility assistant tools", () => {
     mocks.authorize.mockResolvedValue(null);
     await expect(
       definitions.getAiVisibilityTrackerTool.handler({ projectId }, context),
-    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(mocks.service.getTracker).not.toHaveBeenCalled();
+  });
+  it("tells text and structured clients to keep polling queued research", async () => {
+    const keyword = "coffee grinders";
+    mocks.service.researchPrompts.mockResolvedValueOnce({
+      keyword,
+      running: true,
+      stage: "queued",
+      prompts: [],
+      partial: false,
+    });
+    const result = await definitions.researchAiVisibilityPromptsTool.handler(
+      { projectId, keyword, poll: true },
+      context,
+    );
+    expect(result.structuredContent).toMatchObject({
+      data: { running: true, stage: "queued" },
+    });
+    expect(textContent(result)).toContain("queued. Repeat with poll=true");
   });
   it("reads existing progress once without starting another check", async () => {
     const result = await definitions.getAiVisibilityRunTool.handler(
@@ -221,6 +201,20 @@ describe("AI visibility assistant tools", () => {
       ).success,
     ).toBe(true);
     expect(mocks.service.runCheck).toHaveBeenCalledTimes(1);
+  });
+  it("doesn't send a prompt-cap refusal to the cost estimate", async () => {
+    mocks.service.saveTracker.mockRejectedValue(
+      new AiVisibilityError(
+        "PROMPT_LIMIT",
+        "This project would have 1001 unarchived prompts.",
+      ),
+    );
+    const result = await definitions.saveAiVisibilityTrackerTool.handler(
+      { projectId },
+      context,
+    );
+    expect(textContent(result)).not.toContain("cost estimate");
+    expect(textContent(result)).toContain("get_ai_visibility_tracker");
   });
   it("keeps gap-only source scope visible in structured and text-only MCP clients", async () => {
     const sourceData = {

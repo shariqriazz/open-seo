@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Circle, CircleCheck, Loader2 } from "lucide-react";
+import { CircleIcon, CheckCircleIcon } from "@phosphor-icons/react";
+import { Spinner } from "@/client/components/optic";
 
-// Research reports no progress, so steps advance on a timer sized to the
-// usual minute-long run. The last step stays in progress until it finishes.
+// Website setup doesn't report progress. Only this flow estimates the step.
 const STEP_MS = 15_000;
 
 /** Research fills only missing context, so only those steps are listed. */
@@ -29,6 +29,24 @@ export function WebsiteResearchProgress({
     return () => window.clearInterval(interval);
   }, [steps.length]);
   return (
+    <ResearchProgress
+      current={current}
+      steps={steps}
+      note={`This can take a few minutes.${note ? ` ${note}` : ""}`}
+    />
+  );
+}
+
+export function ResearchProgress({
+  current,
+  steps,
+  note,
+}: {
+  current: number;
+  steps: string[];
+  note: string;
+}) {
+  return (
     <div className="flex flex-col items-center gap-5 py-12 text-center">
       {steps.length > 1 && (
         <p
@@ -48,19 +66,19 @@ export function WebsiteResearchProgress({
             className={`flex items-center gap-3 text-sm ${index > current ? "text-muted-foreground" : ""}`}
           >
             {index < current ? (
-              <CircleCheck className="size-4 text-success" aria-hidden />
+              <CheckCircleIcon className="size-4 text-success" aria-hidden />
             ) : index === current ? (
-              <Loader2 className="size-4 animate-spin" aria-hidden />
+              <span className="grid size-4 place-items-center">
+                <Spinner />
+              </span>
             ) : (
-              <Circle className="size-4 opacity-40" aria-hidden />
+              <CircleIcon className="size-4 opacity-40" aria-hidden />
             )}
             {step}
           </li>
         ))}
       </ol>
-      <p className="max-w-sm text-xs text-muted-foreground">
-        This can take up to a minute.{note ? ` ${note}` : ""}
-      </p>
+      <p className="max-w-sm text-xs text-muted-foreground">{note}</p>
     </div>
   );
 }

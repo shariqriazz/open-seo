@@ -1,8 +1,38 @@
-import { dataforseoGet } from "@/server/lib/dataforseo/core";
+import { z } from "zod";
+import { dataforseoGet, dataforseoPost } from "@/server/lib/dataforseo/core";
 import {
   assertOk,
+  buildTaskBilling,
+  type DataforseoApiResponse,
   type DataforseoTaskLike,
 } from "@/server/lib/dataforseo/envelope";
+
+const gotoConversionsSchema = z.array(
+  z.object({ goto: z.string(), url: z.string().url().nullish() }),
+);
+
+/**
+ * The real page behind each google.com/goto URL, keyed by that URL. A URL
+ * DataForSEO couldn't resolve is left out. POST /v3/appendix/goto_url_converter
+ * is billed per request, whatever the number of URLs.
+ */
+export async function resolveGotoUrls(input: {
+  gotoUrls: string[];
+}): Promise<DataforseoApiResponse<Map<string, string>>> {
+  const task = assertOk(
+    await dataforseoPost("/v3/appendix/goto_url_converter", [
+      { goto_urls: input.gotoUrls },
+    ]),
+  );
+  return {
+    data: new Map(
+      gotoConversionsSchema
+        .parse(task.result ?? [])
+        .flatMap(({ goto, url }) => (url ? [[goto, url] as const] : [])),
+    ),
+    billing: buildTaskBilling(task),
+  };
+}
 
 /**
  * Account snapshot from the free GET /v3/appendix/user_data. Every field is

@@ -182,7 +182,9 @@ describe("crawl pacing and cooldowns", () => {
     expect(peak).toBe(2);
   });
 
-  it("slows down after a 429 and speeds back up once the site keeps serving", async () => {
+  // Hostinger served every page at the slowed pace and refused pages again
+  // once the crawl sped back up, so the pace holds for the rest of the audit.
+  it("slows down after a 429 and stays slow while the site keeps serving", async () => {
     const starts: number[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       starts.push(Date.now());
@@ -197,8 +199,7 @@ describe("crawl pacing and cooldowns", () => {
     expect(await result).toEqual({ pagesCrawled: 250, completed: true });
     expect(starts[1]).toBe(30_000);
     const gaps = starts.slice(1).map((at, i) => at - starts[i]);
-    expect(gaps.slice(1, 15).every((gap) => gap >= 2_000)).toBe(true);
-    expect(gaps.slice(-20).every((gap) => gap < 2_000)).toBe(true);
+    expect(gaps.slice(1).every((gap) => gap >= 2_000)).toBe(true);
     expect(saved.every((page) => page.fetchClass === "ok")).toBe(true);
     expect(mocks.claimChunk.mock.calls.length).toBeGreaterThan(1);
   });
@@ -310,7 +311,7 @@ describe("crawl pacing and cooldowns", () => {
     await vi.runAllTimersAsync();
     expect(await result).toMatchObject({
       completed: false,
-      stoppedBy: "crawl-rate-limited",
+      stopIssue: { issueType: "crawl-rate-limited" },
     });
     expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(saved).toHaveLength(3);
@@ -328,11 +329,23 @@ describe("crawl pacing and cooldowns", () => {
     expect(await result).toEqual({
       pagesCrawled: 1,
       completed: false,
-      stoppedBy: "crawl-rate-limited",
+      stopIssue: { issueType: "crawl-rate-limited" },
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mocks.sleepUntil).not.toHaveBeenCalled();
     expect(mocks.releaseUrls.mock.calls[0][0]).toHaveLength(99);
+  });
+});
+
+it("reports the URLs left unvisited when the page limit ends the crawl", async () => {
+  serve(() => 200);
+  const result = crawl(10);
+  // The site has two more URLs than the audit may crawl.
+  urls.push(`${ORIGIN}/left-1`, `${ORIGIN}/left-2`);
+  await vi.runAllTimersAsync();
+  expect((await result).stopIssue).toEqual({
+    issueType: "crawl-page-limit",
+    details: { pagesCrawled: 10, urlsNotCrawled: 2 },
   });
 });
 
@@ -366,7 +379,7 @@ describe("rendering credit hold", () => {
     await vi.runAllTimersAsync();
     expect(await run).toMatchObject({
       completed: false,
-      stoppedBy: "crawl-time-limit",
+      stopIssue: { issueType: "crawl-time-limit" },
     });
     // Four requests a second from t=0, none started at or after the deadline.
     expect(fetchMock).toHaveBeenCalledTimes(20);
@@ -384,7 +397,7 @@ describe("rendering credit hold", () => {
     await vi.runAllTimersAsync();
     expect(await run).toMatchObject({
       completed: false,
-      stoppedBy: "crawl-credits-exhausted",
+      stopIssue: { issueType: "crawl-credits-exhausted" },
     });
     expect(renderUsageCredits(renderUsage)).toBeLessThanOrEqual(credits);
   });
@@ -409,7 +422,7 @@ describe("throttled Shopify pages", () => {
     await vi.runAllTimersAsync();
     expect(await run).toMatchObject({
       completed: false,
-      stoppedBy: "crawl-rate-limited",
+      stopIssue: { issueType: "crawl-rate-limited" },
     });
   });
 });

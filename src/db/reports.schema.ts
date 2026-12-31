@@ -7,6 +7,47 @@ import {
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { projects } from "./app.schema";
+import { organization, user } from "./better-auth-schema";
+import type { TurnStatus } from "@/types/schemas/agent";
+import type { ReportSkill } from "@/types/schemas/reportRuns";
+
+export const reportBranding = sqliteTable("report_branding", {
+  organizationId: text("organization_id")
+    .primaryKey()
+    .references(() => organization.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  logo: text("logo"),
+  accent: text("accent").notNull(),
+  whiteLabel: integer("white_label", { mode: "boolean" }).notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+// One reusable slot per concurrent report. Its id changes with every claim,
+// so late heartbeats and Stop can only affect the run they came from.
+export const reportRuns = sqliteTable(
+  "report_runs",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    slot: integer("slot").notNull(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    skill: text("skill").$type<ReportSkill>().notNull(),
+    status: text("status").$type<TurnStatus>().notNull(),
+    error: text("error"),
+    startedAt: text("started_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("report_runs_slot_idx").on(table.organizationId, table.slot),
+  ],
+);
 
 // ============================================================================
 // Reports: the HTML documents agents write for a project. One row is one whole
@@ -35,7 +76,9 @@ export const reports = sqliteTable(
     // deleted template must not delete or block the reports written from it,
     // and every read of the name is project-scoped anyway.
     templateId: text("template_id"),
-    // The client half of attribution: free text ("Claude Code", "Codex", "SAM",
+    // Private instructions captured at generation, independent of later template edits.
+    guidance: text("guidance"),
+    // The client half of attribution: free text ("Claude Code", "Codex",
     // "API key", a sanitized UA token). Self-reported, so nothing authorizes,
     // filters or bills on it. Stamped at create and never re-stamped.
     createdBy: text("created_by").notNull(),
@@ -46,6 +89,10 @@ export const reports = sqliteTable(
     // UTF-8 byte length of `html`, so readers can detect a truncated read
     // without loading the document.
     sizeBytes: integer("size_bytes").notNull(),
+    // Whether the last save came from an out-of-date skill copy the person can
+    // update, which the report page then says. Null for reports saved before
+    // this was recorded.
+    skillsOutdated: integer("skills_outdated", { mode: "boolean" }),
     // Public share link. Null means not shared: the capability IS the token, so
     // nulling it is what revokes the link. 192 bits of base64url, stored in
     // plaintext — it is an unguessable URL, not a credential to compare against

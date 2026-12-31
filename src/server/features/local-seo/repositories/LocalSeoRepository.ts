@@ -1,6 +1,9 @@
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, notExists, sql } from "drizzle-orm";
+import { chunk } from "remeda";
 import { db } from "@/db";
+import { getPendingPointIds, savePoint } from "./localPointQueries";
 import { getKeywords, saveKeywords } from "./localKeywordQueries";
+import { rowsPerInsert } from "@/db/bulkInsert";
 import { runBatch } from "@/db/runBatch";
 import {
   localRankBusinesses,
@@ -17,7 +20,6 @@ export type LocalTrackerRow = typeof localRankTrackers.$inferSelect;
 type LocalScanRow = typeof localRankScans.$inferSelect;
 export type LocalCheckRow = typeof localRankChecks.$inferSelect;
 export type LocalPointRow = typeof localRankPoints.$inferSelect;
-type BusinessRow = typeof localRankBusinesses.$inferInsert;
 
 async function listTrackers(projectId: string) {
   return db
@@ -27,21 +29,20 @@ async function listTrackers(projectId: string) {
     .orderBy(desc(localRankTrackers.createdAt));
 }
 
-async function getTracker(projectId: string, trackerId: string) {
-  return (
-    (
-      await db
-        .select()
-        .from(localRankTrackers)
-        .where(
-          and(
-            eq(localRankTrackers.projectId, projectId),
-            eq(localRankTrackers.id, trackerId),
-          ),
-        )
-        .limit(1)
-    )[0] ?? null
+function trackerKey(projectId: string, trackerId: string) {
+  return and(
+    eq(localRankTrackers.projectId, projectId),
+    eq(localRankTrackers.id, trackerId),
   );
+}
+
+async function getTracker(projectId: string, trackerId: string) {
+  const [tracker] = await db
+    .select()
+    .from(localRankTrackers)
+    .where(trackerKey(projectId, trackerId))
+    .limit(1);
+  return tracker ?? null;
 }
 
 async function createTracker(
@@ -52,6 +53,46 @@ async function createTracker(
     tx.insert(localRankTrackers).values(tracker),
     ...keywords.map((keyword) => tx.insert(localRankKeywords).values(keyword)),
   ]);
+}
+
+export type LocalTrackerUpdates = Partial<
+  Pick<
+    LocalTrackerRow,
+    | "gridName"
+    | "gridSize"
+    | "spacingKm"
+    | "latitude"
+    | "longitude"
+    | "scheduleInterval"
+    | "nextCheckAt"
+    | "lastSkipReason"
+  >
+>;
+
+async function updateTrackerSettings(
+  projectId: string,
+  trackerId: string,
+  updates: LocalTrackerUpdates,
+) {
+  const [saved] = await db
+    .update(localRankTrackers)
+    .set(updates)
+    .where(
+      and(
+        trackerKey(projectId, trackerId),
+        // A check can start between the service's idle check and this write.
+        updates.gridSize === undefined
+          ? undefined
+          : notExists(activeChecks(projectId, trackerId)),
+      ),
+    )
+    .returning({ id: localRankTrackers.id });
+  return !!saved;
+}
+
+/** The tracker's keywords, checks and results are deleted with it by cascade. */
+async function deleteTracker(projectId: string, trackerId: string) {
+  await db.delete(localRankTrackers).where(trackerKey(projectId, trackerId));
 }
 
 async function listChecks(projectId: string, trackerId: string) {
@@ -172,25 +213,25 @@ async function getScan(projectId: string, scanId: string) {
   );
 }
 
+function activeChecks(projectId: string, trackerId: string) {
+  return db
+    .select()
+    .from(localRankChecks)
+    .where(
+      and(
+        eq(localRankChecks.projectId, projectId),
+        eq(localRankChecks.trackerId, trackerId),
+        inArray(localRankChecks.status, [
+          LocalScanStatus.Queued,
+          LocalScanStatus.Running,
+        ]),
+      ),
+    );
+}
+
 async function getActiveCheck(projectId: string, trackerId: string) {
-  return (
-    (
-      await db
-        .select()
-        .from(localRankChecks)
-        .where(
-          and(
-            eq(localRankChecks.projectId, projectId),
-            eq(localRankChecks.trackerId, trackerId),
-            inArray(localRankChecks.status, [
-              LocalScanStatus.Queued,
-              LocalScanStatus.Running,
-            ]),
-          ),
-        )
-        .limit(1)
-    )[0] ?? null
-  );
+  const [check] = await activeChecks(projectId, trackerId).limit(1);
+  return check ?? null;
 }
 
 async function createCheck(
@@ -200,8 +241,12 @@ async function createCheck(
 ) {
   await runBatch((tx) => [
     tx.insert(localRankChecks).values(check),
-    ...scans.map((scan) => tx.insert(localRankScans).values(scan)),
-    ...points.map((point) => tx.insert(localRankPoints).values(point)),
+    ...chunk(scans, rowsPerInsert(localRankScans)).map((rows) =>
+      tx.insert(localRankScans).values(rows),
+    ),
+    ...chunk(points, rowsPerInsert(localRankPoints)).map((rows) =>
+      tx.insert(localRankPoints).values(rows),
+    ),
   ]);
 }
 
@@ -253,33 +298,28 @@ async function getPoints(scanId: string) {
     .orderBy(asc(localRankPoints.row), asc(localRankPoints.col));
 }
 
-async function savePoint(
-  point: LocalPointRow,
-  businesses: BusinessRow[],
-  rankings: { businessId: string; rank: number }[],
-  rank: number | null,
-  resultsCount: number,
-) {
-  await runBatch((tx) => [
-    ...businesses.map((business) =>
-      tx.insert(localRankBusinesses).values(business).onConflictDoNothing(),
-    ),
-    ...rankings.map((result) =>
-      tx
-        .insert(localRankResults)
-        .values({ id: crypto.randomUUID(), pointId: point.id, ...result }),
-    ),
-    tx
-      .update(localRankPoints)
-      .set({
-        status: LocalPointStatus.Completed,
-        rank,
-        resultsCount,
-        error: null,
-        collectedAt: new Date().toISOString(),
-      })
-      .where(eq(localRankPoints.id, point.id)),
-  ]);
+/** The pins of several scans in one read, without each pin's businesses. */
+async function getPointsForScans(projectId: string, scanIds: string[]) {
+  if (!scanIds.length) return [];
+  return db
+    .select({
+      scanId: localRankPoints.scanId,
+      row: localRankPoints.row,
+      col: localRankPoints.col,
+      latitude: localRankPoints.latitude,
+      longitude: localRankPoints.longitude,
+      status: localRankPoints.status,
+      rank: localRankPoints.rank,
+    })
+    .from(localRankPoints)
+    .innerJoin(localRankScans, eq(localRankScans.id, localRankPoints.scanId))
+    .where(
+      and(
+        eq(localRankScans.projectId, projectId),
+        inArray(localRankPoints.scanId, scanIds),
+      ),
+    )
+    .orderBy(asc(localRankPoints.row), asc(localRankPoints.col));
 }
 
 async function failPoint(pointId: string, error: string) {
@@ -342,6 +382,8 @@ export const LocalSeoRepository = {
   listTrackers,
   getTracker,
   createTracker,
+  updateTrackerSettings,
+  deleteTracker,
   getKeywords,
   saveKeywords,
   listChecks,
@@ -355,6 +397,8 @@ export const LocalSeoRepository = {
   updateCheck,
   updateScan,
   getPoints,
+  getPointsForScans,
+  getPendingPointIds,
   savePoint,
   failPoint,
   failPendingPoints,

@@ -1,15 +1,4 @@
-import { readFileSync } from "node:fs";
-import type { Client, InValue } from "@libsql/client";
-import type { LibSQLDatabase } from "drizzle-orm/libsql";
-import {
-  afterAll,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalSeoService } from "./LocalSeoService";
 import {
   finalizeLocalCheck,
@@ -21,44 +10,30 @@ import {
   LocalPointStatus,
   LocalScanStatus,
   localPointLabel,
+  localPointOffsetKm,
 } from "@/shared/local-seo";
 
 const mocks = vi.hoisted(() => ({
-  client: null as Client | null,
-  database: null as LibSQLDatabase | null,
   createWorkflow: vi.fn(),
   workflowStatus: vi.fn(),
   search: vi.fn(),
   hosted: vi.fn(),
   credits: vi.fn(),
+  mapsKey: vi.fn(),
+  cities: new Map<string, string>(),
 }));
 
-vi.mock("@/db", async () => {
-  const { createClient } = await import("@libsql/client");
-  const { drizzle } = await import("drizzle-orm/libsql");
-  mocks.client = createClient({ url: "file::memory:" });
-  mocks.database = drizzle(mocks.client);
-  return { db: mocks.database };
+const { client, db } = await vi.hoisted(async () => {
+  const { createLocalSeoTestDb } = await import("./localSeoTestDb");
+  return createLocalSeoTestDb();
 });
-vi.mock("@/db/runBatch", () => ({
-  runBatch: async (
-    build: (
-      tx: Pick<LibSQLDatabase, "insert" | "update" | "delete">,
-    ) => { toSQL: () => { sql: string; params: InValue[] } }[],
-  ) => {
-    if (!mocks.database || !mocks.client)
-      throw new Error("Database not initialized");
-    await mocks.client.batch(
-      build(mocks.database).map((query) => {
-        const { sql, params } = query.toSQL();
-        return { sql, args: params };
-      }),
-      "write",
-    );
-  },
-}));
+vi.mock("@/db/d1/client", () => ({ d1Db: db }));
 vi.mock("cloudflare:workers", () => ({
   env: {
+    KV: {
+      get: (k: string) => mocks.cities.get(k) ?? null,
+      put: (k: string, value: string) => mocks.cities.set(k, value),
+    },
     LOCAL_RANK_WORKFLOW: {
       create: mocks.createWorkflow,
       get: async () => ({ status: mocks.workflowStatus }),
@@ -70,6 +45,7 @@ vi.mock("@/server/lib/dataforseo", () => ({
 }));
 vi.mock("@/server/lib/runtime-env", () => ({
   isHostedServerAuthMode: mocks.hosted,
+  getOptionalEnvValue: mocks.mapsKey,
 }));
 vi.mock("@/server/billing/subscription", () => ({
   getOrCreateOrganizationCustomer: async (customer: {
@@ -77,6 +53,10 @@ vi.mock("@/server/billing/subscription", () => ({
   }) => ({ id: customer.organizationId }),
   getUsageCreditsRemaining: mocks.credits,
 }));
+
+function addressPart(type: string, name: string, short = name) {
+  return { types: [type], long_name: name, short_name: short };
+}
 
 const customer = {
   projectId: "project-a",
@@ -92,18 +72,10 @@ const business = {
   latitude: 45.52,
   longitude: -122.68,
 };
-const client = mocks.client;
-if (!client) throw new Error("Database not initialized");
 
-beforeAll(async () => {
-  await client.executeMultiple(`
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE projects (id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, archived_at TEXT);
-    ${readFileSync("drizzle/sqlite/0060_reflective_wrecker.sql", "utf8")}
-  `);
-});
 afterAll(() => client.close());
 beforeEach(async () => {
+  mocks.mapsKey.mockResolvedValue(undefined);
   mocks.createWorkflow.mockResolvedValue({ id: "workflow" });
   mocks.workflowStatus.mockResolvedValue({ status: "running" });
   mocks.search.mockImplementation(async (searches: unknown[]) =>
@@ -127,10 +99,7 @@ async function trackerAndInput(gridSize: 3 | 5 = 3, keywords = ["bookstore"]) {
     },
     "en",
   );
-  const state = await LocalSeoService.getTracker(
-    customer.projectId,
-    tracker.id,
-  );
+  const state = await LocalSeoService.getTracker(customer, tracker.id);
   return {
     tracker,
     input: {
@@ -142,6 +111,15 @@ async function trackerAndInput(gridSize: 3 | 5 = 3, keywords = ["bookstore"]) {
   };
 }
 
+/** 5×5 points, 5 km apart, centered 11 km north of the listing. */
+const movedCenter = { latitude: 45.62, longitude: -122.68 };
+const changeToMetroArea = (projectId: string, trackerId: string) =>
+  LocalSeoService.updateSettings({
+    projectId,
+    trackerId,
+    area: { gridSize: 5, spacingKm: 5, ...movedCenter },
+  });
+
 async function startedScan() {
   const { input } = await trackerAndInput();
   const check = await LocalSeoService.startCheck(input, customer);
@@ -151,8 +129,8 @@ async function startedScan() {
 
 async function searchedScan() {
   const scan = await startedScan();
-  const [plan] = await prepareLocalCheck(customer.projectId, scan.checkId);
-  await searchLocalPoints(plan, plan.points, customer);
+  const { plans } = await prepareLocalCheck(customer.projectId, scan.checkId);
+  await searchLocalPoints(plans[0], plans[0].points, customer);
   return scan;
 }
 
@@ -172,10 +150,7 @@ describe("saved local SEO scans", () => {
       );
       expect([same.id, otherClick.id]).toEqual([first.id, first.id]);
       expect(mocks.createWorkflow).toHaveBeenCalledTimes(1);
-      const state = await LocalSeoService.getTracker(
-        customer.projectId,
-        input.trackerId,
-      );
+      const state = await LocalSeoService.getTracker(customer, input.trackerId);
       expect(state.scans.map((scan) => scan.keywordId)).toEqual(
         expect.arrayContaining(state.keywords.map((keyword) => keyword.id)),
       );
@@ -193,23 +168,134 @@ describe("saved local SEO scans", () => {
     },
   );
 
-  it("prevents another project from reading or starting a tracker or scan", async () => {
+  it("uses the moved grid center for the city and reuses it in the list", async () => {
+    const { tracker } = await trackerAndInput();
+    await changeToMetroArea(customer.projectId, tracker.id);
+    mocks.mapsKey.mockResolvedValue("test-key");
+    const address_components = [
+      addressPart("locality", "Vancouver"),
+      addressPart("administrative_area_level_1", "Washington", "WA"),
+    ];
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        Response.json({ status: "OK", results: [{ address_components }] }),
+      );
+    const saved = await LocalSeoService.getTracker(customer, tracker.id);
+    expect(saved.tracker.gridCity).toBe("Vancouver, WA");
+    const url = request.mock.calls[0][0];
+    expect(url instanceof URL && url.searchParams.get("latlng")).toBe(
+      "45.62,-122.68",
+    );
+    const [row] = await LocalSeoService.listTrackers(customer);
+    expect(row.gridCity).toBe("Vancouver, WA");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("renames an existing grid without changing its listing or search area", async () => {
+    const { tracker } = await trackerAndInput();
+    const key = { projectId: tracker.projectId, trackerId: tracker.id };
+    await changeToMetroArea(key.projectId, key.trackerId);
+    await LocalSeoService.updateSettings({ ...key, gridName: "Midtown" });
+    const saved = await LocalSeoService.getTracker(customer, tracker.id);
+    expect(saved.tracker).toMatchObject({
+      ...tracker,
+      gridName: "Midtown",
+      gridSize: 5,
+      spacingKm: 5,
+      ...movedCenter,
+    });
+  });
+
+  it("prevents another project from reading, starting, changing or deleting a tracker or scan", async () => {
     const { input } = await trackerAndInput();
     const check = await LocalSeoService.startCheck(input, customer);
     const [scan] = await repo.getScansForCheck(customer.projectId, check.id);
+    const other = {
+      ...customer,
+      projectId: "project-b",
+      organizationId: "org-b",
+    };
     await expect(
-      LocalSeoService.getTracker("project-b", input.trackerId),
+      LocalSeoService.getTracker(other, input.trackerId),
     ).rejects.toThrow("not found in this project");
     await expect(LocalSeoService.getScan("project-b", scan.id)).rejects.toThrow(
       "not found in this project",
     );
     await expect(
-      LocalSeoService.startCheck(
-        { ...input, projectId: "project-b" },
-        { ...customer, projectId: "project-b", organizationId: "org-b" },
-      ),
+      LocalSeoService.startCheck({ ...input, projectId: "project-b" }, other),
     ).rejects.toThrow("not found in this project");
-    expect(await LocalSeoService.listTrackers("project-b")).toEqual([]);
+    await expect(
+      changeToMetroArea("project-b", input.trackerId),
+    ).rejects.toThrow("not found in this project");
+    await expect(
+      LocalSeoService.deleteTracker("project-b", input.trackerId),
+    ).rejects.toThrow("not found in this project");
+    expect(await LocalSeoService.listTrackers(other)).toEqual([]);
+  });
+
+  it("waits for a running check before deleting a business or changing its area", async () => {
+    const scan = await startedScan();
+    expect(
+      await LocalSeoService.deleteTracker(customer.projectId, scan.trackerId),
+    ).toBe(false);
+    expect(await LocalSeoService.listTrackers(customer)).toHaveLength(1);
+    await expect(
+      changeToMetroArea(customer.projectId, scan.trackerId),
+    ).rejects.toThrow("Wait for the current check");
+  });
+
+  it("deletes a business with its keywords, checks and results", async () => {
+    mocks.search.mockImplementation(async (searches: unknown[]) =>
+      searches.map(() => ({
+        status: "fulfilled",
+        value: [{ title: business.title, cid: business.cid, rank_absolute: 1 }],
+      })),
+    );
+    const scan = await searchedScan();
+    await finalizeLocalCheck(customer.projectId, scan.checkId);
+    expect(
+      await LocalSeoService.deleteTracker(customer.projectId, scan.trackerId),
+    ).toBe(true);
+    expect(await LocalSeoService.listTrackers(customer)).toEqual([]);
+    const left = await client.execute(`
+      SELECT (SELECT count(*) FROM local_rank_keywords)
+        + (SELECT count(*) FROM local_rank_checks)
+        + (SELECT count(*) FROM local_rank_scans)
+        + (SELECT count(*) FROM local_rank_points)
+        + (SELECT count(*) FROM local_rank_businesses)
+        + (SELECT count(*) FROM local_rank_results) AS count`);
+    expect(left.rows[0]?.count).toBe(0);
+  });
+
+  it("searches the new area and center after a change and keeps earlier checks' points", async () => {
+    const scan = await searchedScan();
+    await finalizeLocalCheck(customer.projectId, scan.checkId);
+    await changeToMetroArea(customer.projectId, scan.trackerId);
+    const state = await LocalSeoService.getTracker(customer, scan.trackerId);
+    const check = await LocalSeoService.startCheck(
+      {
+        projectId: customer.projectId,
+        trackerId: scan.trackerId,
+        requestId: crypto.randomUUID(),
+        maxCostCredits: state.estimate.costCredits,
+      },
+      customer,
+    );
+    const [next] = await repo.getScansForCheck(customer.projectId, check.id);
+    // A scan's point count, and how far its north-west point is from a center.
+    const northWest = async (scanId: string, center: typeof movedCenter) => {
+      const saved = await LocalSeoService.getScan(customer.projectId, scanId);
+      return [saved.points.length, localPointOffsetKm(center, saved.points[0])];
+    };
+    // 3×3 points 2 km apart, then 5×5 points 5 km apart around the new center.
+    expect([
+      await northWest(scan.id, business),
+      await northWest(next.id, movedCenter),
+    ]).toEqual([
+      [9, { north: 2, east: -2 }],
+      [25, { north: 10, east: -10 }],
+    ]);
   });
 
   it("rejects a lower credit approval before submitting paid searches", async () => {
@@ -224,16 +310,24 @@ describe("saved local SEO scans", () => {
     expect(mocks.createWorkflow).not.toHaveBeenCalled();
   });
 
-  it("matches the exact listing and stores competitors once", async () => {
+  it("matches the exact unpaid listing and stores competitors once", async () => {
     const items = [
-      { title: business.title, cid: "other-branch", rank_absolute: 1 },
+      {
+        type: "maps_paid_item",
+        title: business.title,
+        cid: business.cid,
+        rank_absolute: 1,
+      },
+      { title: business.title, cid: "other-branch", rank_absolute: 2 },
+      { title: "Second", cid: "second", rank_absolute: 3 },
       {
         title: business.title,
         cid: business.cid,
-        rank_absolute: 7,
+        rank_absolute: 4,
+        rank_group: 3,
         rating: { value: 4.8, votes_count: 50 },
       },
-      { title: business.title, cid: business.cid, rank_absolute: 8 },
+      { title: business.title, cid: business.cid, rank_absolute: 5 },
     ];
     mocks.search.mockImplementation(async (searches: unknown[]) =>
       searches.map(() => ({ status: "fulfilled", value: items })),
@@ -242,19 +336,18 @@ describe("saved local SEO scans", () => {
     await finalizeLocalCheck(customer.projectId, scan.checkId);
     const saved = await LocalSeoService.getScan(customer.projectId, scan.id);
     expect(saved.scan.status).toBe(LocalScanStatus.Completed);
-    const state = await LocalSeoService.getTracker(
-      customer.projectId,
-      scan.trackerId,
-    );
+    const state = await LocalSeoService.getTracker(customer, scan.trackerId);
     expect(state.scans.find((row) => row.id === scan.id)).toMatchObject({
-      summary: { completed: 9, found: 9, averageRank: 7, top3Percent: 0 },
+      summary: { completed: 9, found: 9, averageRank: 3, top3Percent: 100 },
     });
     const point = saved.points[0];
+    expect(point.resultsCount).toBe(4);
     expect(
       saved.results.filter((result) => result.pointId === point.id),
     ).toMatchObject([
       { cid: "other-branch", rank: 1 },
-      { cid: business.cid, rank: 7, rating: 4.8, reviews: 50 },
+      { cid: "second", rank: 2 },
+      { cid: business.cid, rank: 3, rating: 4.8, reviews: 50 },
     ]);
     expect(
       (
@@ -262,7 +355,7 @@ describe("saved local SEO scans", () => {
           "SELECT count(*) AS count FROM local_rank_businesses",
         )
       ).rows[0]?.count,
-    ).toBe(2);
+    ).toBe(3);
   });
 
   it("distinguishes sparse results from failed searches and excludes failures from coverage", async () => {
@@ -289,10 +382,7 @@ describe("saved local SEO scans", () => {
     await finalizeLocalCheck(customer.projectId, scan.checkId);
     const saved = await LocalSeoService.getScan(customer.projectId, scan.id);
     expect(saved.scan.status).toBe(LocalScanStatus.Partial);
-    const state = await LocalSeoService.getTracker(
-      customer.projectId,
-      scan.trackerId,
-    );
+    const state = await LocalSeoService.getTracker(customer, scan.trackerId);
     expect(state.scans.find((row) => row.id === scan.id)).toMatchObject({
       summary: { completed: 7, found: 1, averageRank: 2, top3Percent: 14 },
     });
@@ -311,6 +401,18 @@ describe("saved local SEO scans", () => {
       "INSUFFICIENT_CREDITS",
     );
     expect(mocks.createWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("keeps a running check when its workflow lookup fails", async () => {
+    const scan = await startedScan();
+    // Past the startup grace, where a missing workflow would end the check.
+    await client.execute({
+      sql: "UPDATE local_rank_checks SET created_at = ?",
+      args: [new Date(Date.now() - 5 * 60_000).toISOString()],
+    });
+    mocks.workflowStatus.mockRejectedValue(new Error("internal error"));
+    const saved = await LocalSeoService.getScan(customer.projectId, scan.id);
+    expect(saved.scan.status).toBe(LocalScanStatus.Queued);
   });
 
   it("marks unfinished points as failed when the workflow stops", async () => {

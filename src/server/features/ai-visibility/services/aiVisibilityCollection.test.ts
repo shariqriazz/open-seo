@@ -1,16 +1,17 @@
+/* eslint-disable max-lines -- every way a run collects answers, on one set of provider fakes */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { aiObservations, projectCompetitors } from "@/db/schema";
+import { aiObservations, aiRuns, projectCompetitors } from "@/db/schema";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import { AppError } from "@/server/lib/errors";
 import { AiVisibilityRepository as repo } from "../repositories/AiVisibilityRepository";
 import {
-  collectAiLiveBatch,
-  collectAiModelBatch,
+  collectAiLiveBatch as collectLiveSteps,
   collectAiRound,
-  finalizeAiRun,
+  collectLateAiAnswers,
   postAiBatch,
   prepareAiRun,
 } from "./aiVisibilityCollection";
+import { finalizeAiRun } from "./aiVisibilityRunOutcome";
 import { configuration, customer } from "./aiVisibilityTestFixtures";
 
 const { testDb, dataforseo } = await vi.hoisted(async () => {
@@ -49,13 +50,24 @@ vi.mock("@/server/lib/dataforseo/llm-models", () => ({
   resolveLatestLlmModelName: async () => "claude-sonnet-5",
 }));
 
+const collectAiLiveBatch = collectLiveSteps.bind(null, (_attempt, run) =>
+  run(),
+);
 const runId = "run";
 const market = { locationCode: 2840, languageCode: "en" };
+const tasks = [
+  { tag: "answer-0", prompt: "Which SEO tools?" },
+  { tag: "answer-1", prompt: "Best rank tracker?" },
+];
+const liveTasks = tasks.map((task) => ({
+  ...task,
+  engine: "chatgpt" as const,
+}));
 const pendingTask = {
   tag: "answer-0",
   taskId: "task",
+  costUsd: 0.002,
   engine: "chatgpt",
-  prompt: "Which SEO tools?",
   attempts: 1,
 } as const;
 const liveAnswer = {
@@ -108,6 +120,12 @@ beforeEach(async () => {
 });
 
 describe("AI answer collection", () => {
+  it("gives each self-hosted Cloro answer its own live step", async () => {
+    const plan = await prepareAiRun(runId, "cloro");
+    if (!plan.live) throw new Error("Expected a live run");
+    expect(plan.batches.map((batch) => batch.length)).toEqual([1, 1]);
+  });
+
   it("saves an answer with its citations and each brand's mention and citation", async () => {
     dataforseo.fetchTaskResult.mockResolvedValue({
       status: "completed",
@@ -157,16 +175,14 @@ describe("AI answer collection", () => {
   });
 
   it("fails the answers DataForSEO did not accept and collects the rest", async () => {
-    dataforseo.trackingTaskPost.mockResolvedValue([
-      { tag: "answer-0", taskId: "task" },
-    ]);
+    dataforseo.trackingTaskPost.mockResolvedValue({
+      tasks: [{ tag: "answer-0", taskId: "task", costUsd: 0.002 }],
+      hold: null,
+    });
 
-    const pending = await postAiBatch(runId, customer, market, {
+    const { pending } = await postAiBatch(runId, customer, market, {
       engine: "chatgpt",
-      tasks: [
-        { tag: "answer-0", prompt: "Which SEO tools?" },
-        { tag: "answer-1", prompt: "Best rank tracker?" },
-      ],
+      tasks,
     });
 
     expect(pending).toEqual([pendingTask]);
@@ -175,20 +191,61 @@ describe("AI answer collection", () => {
     });
   });
 
-  it("counts the attempt of an answer posted again, so its retries stop at 3", async () => {
-    dataforseo.trackingTaskPost.mockResolvedValue([
-      { tag: "answer-0", taskId: "task" },
-    ]);
+  it("queues a run over 100 answers, and reads its prompts when it posts them", async () => {
+    const [{ promptId }] = await repo.getObservations([runId]);
+    const config = await repo.getConfiguration("project");
+    if (!config) throw new Error("Expected saved configuration");
+    const prompts = Array.from({ length: 99 }, (_, i) => ({
+      ...config.prompts[0],
+      id: `prompt-${i}`,
+      text: `Question ${i}?`,
+    }));
+    await repo.saveConfiguration({ ...config, prompts });
+    const add = (id: string, prompt: string) =>
+      testDb.db.insert(aiObservations).values({
+        id,
+        runId,
+        promptId: prompt,
+        engine: "gemini",
+        branded: false,
+      });
+    for (const prompt of prompts.slice(1))
+      await add(`more-${prompt.id}`, prompt.id);
+    expect(await prepareAiRun(runId)).toMatchObject({ live: true });
+    await add("one-more", promptId);
 
-    const pending = await postAiBatch(runId, customer, market, {
+    const plan = await prepareAiRun(runId);
+    if (plan.live) throw new Error("Expected a queued run");
+    // A step can return 1 MiB, which 4,000 prompts would pass.
+    expect(JSON.stringify(plan)).not.toContain("Question");
+    dataforseo.trackingTaskPost.mockResolvedValue({ tasks: [], hold: null });
+    for (const batch of plan.batches)
+      await postAiBatch(runId, customer, market, batch);
+
+    expect(JSON.stringify(dataforseo.trackingTaskPost.mock.calls)).toContain(
+      "Question 98?",
+    );
+    expect(await repo.listPendingObservationIds(runId)).toEqual([]);
+  });
+
+  it("counts the attempt of an answer posted again, so its retries stop after three attempts", async () => {
+    dataforseo.trackingTaskPost.mockResolvedValue({
+      tasks: [{ tag: "answer-0", taskId: "task", costUsd: 0.002 }],
+      hold: null,
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    const post = postAiBatch(runId, customer, market, {
       engine: "chatgpt",
       tasks: [{ tag: "answer-0", prompt: "Which SEO tools?", attempts: 2 }],
     });
 
+    await vi.runAllTimersAsync();
+    const { pending } = await post;
     expect(pending).toEqual([{ ...pendingTask, attempts: 3 }]);
   });
 
-  it("returns a queued answer DataForSEO's backend failed for a new post, and fails it after the last attempt", async () => {
+  it("never buys a paid DataForSEO task again and retries the free failure", async () => {
     dataforseo.fetchTaskResult.mockResolvedValue(providerFailure);
 
     const round = await collectAiRound(
@@ -198,8 +255,7 @@ describe("AI answer collection", () => {
         {
           ...pendingTask,
           tag: "answer-1",
-          prompt: "Best rank tracker?",
-          attempts: 3,
+          costUsd: 0,
         },
       ],
       true,
@@ -208,10 +264,10 @@ describe("AI answer collection", () => {
     expect(round.retry).toEqual([
       {
         engine: "chatgpt",
-        tasks: [{ tag: "answer-0", prompt: "Which SEO tools?", attempts: 1 }],
+        tasks: [{ tag: "answer-1", attempts: 1 }],
       },
     ]);
-    expect(await repo.getObservation("answer-1")).toMatchObject({
+    expect(await repo.getObservation("answer-0")).toMatchObject({
       status: "failed",
       error: "UPSTREAM_UNAVAILABLE",
     });
@@ -225,12 +281,9 @@ describe("AI answer collection", () => {
           : Promise.resolve({ items: [] }),
     );
 
-    void collectAiModelBatch(runId, customer, market, {
+    void collectAiLiveBatch(runId, customer, market, {
       engine: "claude",
-      tasks: [
-        { tag: "answer-0", prompt: "Which SEO tools?" },
-        { tag: "answer-1", prompt: "Best rank tracker?" },
-      ],
+      tasks,
     });
 
     await vi.waitFor(async () =>
@@ -265,12 +318,9 @@ describe("AI answer collection", () => {
       },
     );
 
-    await collectAiModelBatch(runId, customer, market, {
+    await collectAiLiveBatch(runId, customer, market, {
       engine: "claude",
-      tasks: [
-        { tag: "answer-0", prompt: "Which SEO tools?" },
-        { tag: "answer-1", prompt: "Best rank tracker?" },
-      ],
+      tasks,
     });
 
     expect(dataforseo.llmResponse).toHaveBeenCalledWith(
@@ -293,37 +343,38 @@ describe("AI answer collection", () => {
     });
   });
 
-  it("asks a model answer again only when DataForSEO returned the failed task", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout"] });
-    dataforseo.llmResponse.mockImplementation(
-      async ({ userPrompt }: { userPrompt: string }) => {
-        if (userPrompt === "Best rank tracker?")
-          throw new AppError("UPSTREAM_UNAVAILABLE", "DataForSEO HTTP 502");
-        throw new DataforseoChargedTaskError(
-          "Internal Server Error.",
-          { path: [], costUsd: 0 },
-          false,
-          "UPSTREAM_UNAVAILABLE",
-        );
-      },
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
+  const modelFailure = (costUsd: number) =>
+    new DataforseoChargedTaskError(
+      "Internal Server Error.",
+      { path: [], costUsd },
+      false,
+      "UPSTREAM_UNAVAILABLE",
     );
+  it.each([
+    [
+      "HTTP 502",
+      new AppError("UPSTREAM_UNAVAILABLE", "DataForSEO HTTP 502", {
+        provider: "dataforseo",
+        providerStatus: "502",
+      }),
+      3,
+    ],
+    ["uncharged task", modelFailure(0), 3],
+    ["charged task", modelFailure(0.002), 1],
+  ] as const)("handles a model %s failure", async (_name, error, attempts) => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    dataforseo.llmResponse.mockRejectedValue(error);
 
-    const collecting = collectAiModelBatch(runId, customer, market, {
+    const collecting = collectAiLiveBatch(runId, customer, market, {
       engine: "claude",
-      tasks: [
-        { tag: "answer-0", prompt: "Which SEO tools?" },
-        { tag: "answer-1", prompt: "Best rank tracker?" },
-      ],
+      tasks: [tasks[0]],
     });
     await vi.runAllTimersAsync();
     await collecting;
 
-    expect(dataforseo.llmResponse).toHaveBeenCalledTimes(4);
+    expect(dataforseo.llmResponse).toHaveBeenCalledTimes(attempts);
     expect(await repo.getObservation("answer-0")).toMatchObject({
-      status: "failed",
-      error: "UPSTREAM_UNAVAILABLE",
-    });
-    expect(await repo.getObservation("answer-1")).toMatchObject({
       status: "failed",
       error: "UPSTREAM_UNAVAILABLE",
     });
@@ -356,10 +407,7 @@ describe("AI answer collection", () => {
       { status: "rejected", reason: new Error("Timed out") },
     ]);
 
-    await collectAiLiveBatch(runId, customer, market, [
-      { tag: "answer-0", prompt: "Which SEO tools?", engine: "chatgpt" },
-      { tag: "answer-1", prompt: "Best rank tracker?", engine: "chatgpt" },
-    ]);
+    await collectAiLiveBatch(runId, customer, market, liveTasks);
 
     expect(await repo.getObservation("answer-0")).toMatchObject({
       status: "completed",
@@ -379,10 +427,7 @@ describe("AI answer collection", () => {
       .mockResolvedValueOnce([liveAnswer, failed])
       .mockResolvedValueOnce([failed]);
 
-    const collecting = collectAiLiveBatch(runId, customer, market, [
-      { tag: "answer-0", prompt: "Which SEO tools?", engine: "chatgpt" },
-      { tag: "answer-1", prompt: "Best rank tracker?", engine: "chatgpt" },
-    ]);
+    const collecting = collectAiLiveBatch(runId, customer, market, liveTasks);
     await vi.runAllTimersAsync();
     await collecting;
 
@@ -401,10 +446,7 @@ describe("AI answer collection", () => {
     vi.spyOn(repo, "persistAnswer").mockRejectedValueOnce(new Error("D1"));
     vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await collectAiLiveBatch(runId, customer, market, [
-      { tag: "answer-0", prompt: "Which SEO tools?", engine: "chatgpt" },
-      { tag: "answer-1", prompt: "Best rank tracker?", engine: "chatgpt" },
-    ]);
+    await collectAiLiveBatch(runId, customer, market, liveTasks);
 
     expect(await repo.getObservation("answer-0")).toMatchObject({
       status: "pending",
@@ -414,29 +456,59 @@ describe("AI answer collection", () => {
     });
   });
 
-  it("fails answers that never arrived and finishes the run as partial", async () => {
+  it("fills in an answer that arrives after the run finished, and clears the notice", async () => {
     dataforseo.fetchTaskResult.mockResolvedValue(liveAnswer.value);
     await collectAiRound(runId, [pendingTask], true);
-
     await finalizeAiRun(runId);
 
-    expect(await repo.getRunInternal(runId)).toMatchObject({
-      status: "partial",
-    });
+    const late = { ...pendingTask, tag: "answer-1" };
+    expect(await collectLateAiAnswers(runId, [late])).toEqual({ pending: [] });
+
     expect(await repo.getObservation("answer-1")).toMatchObject({
-      status: "failed",
-      error: "No answer arrived within the collection window.",
+      status: "completed",
+      error: null,
     });
-  });
-
-  it("tells the tracker the check could not collect answers when none arrived", async () => {
-    await finalizeAiRun(runId);
-
     expect(await repo.getRunInternal(runId)).toMatchObject({
-      status: "failed",
+      status: "completed",
     });
-    expect((await repo.getTracker("project"))?.lastSkipReason).toBe(
-      "The last check could not collect answers.",
-    );
+    expect((await repo.getTracker("project"))?.lastSkipReason).toBeNull();
+  });
+});
+
+describe("AI answer collection across credit balances", () => {
+  it("splits a queued batch where the monthly credits run out", async () => {
+    const [{ promptId }] = await repo.getObservations([runId]);
+    await testDb.db.update(aiRuns).set({ trigger: "scheduled" });
+    const config = await repo.getConfiguration("project");
+    if (!config) throw new Error("Expected saved configuration");
+    const prompts = Array.from({ length: 98 }, (_, i) => ({
+      ...config.prompts[0],
+      id: `prompt-${i}`,
+      text: `Question ${i}?`,
+    }));
+    await repo.saveConfiguration({ ...config, prompts });
+    for (const { id } of prompts)
+      await testDb.db.insert(aiObservations).values({
+        id: `more-${id}`,
+        runId,
+        promptId: id,
+        engine: "chatgpt",
+        branded: false,
+      });
+    await testDb.db.insert(aiObservations).values({
+      id: "gemini",
+      runId,
+      promptId,
+      engine: "gemini",
+      branded: false,
+    });
+    const sizes = async (balances: number[]) => {
+      const plan = await prepareAiRun(runId, "cloro", balances);
+      return plan.live ? [] : plan.batches.map((batch) => batch.tasks.length);
+    };
+
+    // 100 ChatGPT answers cost 199 credits.
+    expect(await sizes([500, 0])).toEqual([100, 1]);
+    expect(await sizes([180, 180])).toEqual([90, 10, 1]);
   });
 });

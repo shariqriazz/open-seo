@@ -10,6 +10,9 @@ import { mcpResponse } from "@/server/mcp/formatters";
 import { optionalMetaOutputSchema } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import { projectIdSchema } from "@/server/mcp/schemas";
+import { buildConnectGscUrl, buildDashboardUrl } from "@/server/mcp/urls";
+import { captureMetaSetupStep, MetaSetupEvent } from "@/server/referrals/meta";
+import { formatGscPlatformLabel } from "@/shared/gsc";
 
 // MCP counterparts of the dashboard's "pick a Search Console property / GA4
 // property" screens, so an agent can finish project setup after the user has
@@ -41,11 +44,14 @@ const listAnnotations = {
   destructiveHint: false,
 } as const;
 
+// Setting replaces the project's previous binding. The caller can only bind
+// through their own Google accounts, so one made by another member can't be
+// put back.
 const setAnnotations = {
   readOnlyHint: false,
   idempotentHint: true,
   openWorldHint: true,
-  destructiveHint: false,
+  destructiveHint: true,
 } as const;
 
 function grantHeader(grant: {
@@ -71,7 +77,7 @@ export const listSearchConsoleSitesTool = {
   config: {
     title: "List Search Console sites",
     description:
-      "Lists the Search Console properties visible to each Google account the calling user has connected in the OpenSEO dashboard, and flags the one bound to the project. Use it to find the siteUrl (e.g. sc-domain:example.com or https://www.example.com/) and accountId to pass to set_search_console_site. Cannot connect a new Google account; that happens on the project's Integrations page. Uses no credits. Read-only.",
+      "List the Search Console properties (websites, domains, and verified YouTube/Instagram/TikTok/X platform properties) visible to each Google account the user has connected in the OpenSEO dashboard, and flag the one bound to the project. Use it to find the siteUrl (such as sc-domain:example.com or sc-creator-profile:...) and accountId to pass to set_search_console_site. It cannot connect a new Google account: connectUrl is the page where the user does that. Uses no credits.",
     inputSchema: { projectId: projectIdSchema } as const,
     outputSchema: z.looseObject({
       ok: z.boolean(),
@@ -83,16 +89,24 @@ export const listSearchConsoleSitesTool = {
             z.looseObject({
               siteUrl: z.string(),
               permissionLevel: z.string(),
+              platformProperty: z
+                .looseObject({
+                  platform: z.string(),
+                  handle: z.string().optional(),
+                })
+                .optional(),
               isSelected: z.boolean(),
             }),
           ),
         }),
       ),
+      connectUrl: z.string(),
       ...optionalMetaOutputSchema,
     }),
     annotations: listAnnotations,
   },
   handler: withMcpProjectAuth(async (args: { projectId: string }, context) => {
+    const connectUrl = buildConnectGscUrl(context.baseUrl, args.projectId);
     const [siteList, connection] = await Promise.all([
       GscService.listSitesForUserWithGrantStatus(context.auth.userId),
       GscService.getConnection(args.projectId),
@@ -102,6 +116,9 @@ export const listSearchConsoleSitesTool = {
       sites: grant.sites.map((site) => ({
         siteUrl: site.siteUrl,
         permissionLevel: site.permissionLevel,
+        ...(site.platformProperty
+          ? { platformProperty: site.platformProperty }
+          : {}),
         // Connections made before accounts were recorded have no
         // gscAccountId; match them on the site alone.
         isSelected:
@@ -111,22 +128,32 @@ export const listSearchConsoleSitesTool = {
     }));
     const text =
       accounts.length === 0
-        ? "No Google account with Search Console access is connected to this OpenSEO user. Connect one on the project's Integrations page in the dashboard."
+        ? `No Google account with Search Console access is connected to this OpenSEO user. Connect one here: ${connectUrl}`
         : accounts
             .map((grant) =>
               [
                 grantHeader(grant),
-                ...grant.sites.map(
-                  (site) =>
-                    `    ${site.siteUrl}  ${site.permissionLevel}${site.isSelected ? "  [selected]" : ""}`,
-                ),
+                ...grant.sites.map((site) => {
+                  const platformLabel = formatGscPlatformLabel(
+                    site.platformProperty,
+                  );
+                  return (
+                    `    ${site.siteUrl}` +
+                    (platformLabel ? `  (${platformLabel})` : "") +
+                    `  ${site.permissionLevel}` +
+                    (site.isSelected ? "  [selected]" : "")
+                  );
+                }),
               ].join("\n"),
             )
-            .join("\n");
+            .join("\n") +
+          (accounts.every((grant) => grant.sites.length === 0)
+            ? `\nNo Search Console property is available from these accounts. The user can reconnect Google or connect another account here: ${connectUrl}`
+            : "");
     return mcpResponse({
       text,
       meta: buildProjectMeta(context, args.projectId),
-      structuredContent: { ok: true, accounts },
+      structuredContent: { ok: true, accounts, connectUrl },
     });
   }),
 };
@@ -142,7 +169,7 @@ const setSiteInputSchema = {
     .trim()
     .min(1)
     .describe(
-      "Search Console property exactly as list_search_console_sites returns it (e.g. sc-domain:example.com or https://www.example.com/).",
+      "Search Console property exactly as list_search_console_sites returns it (e.g. sc-domain:example.com, https://www.example.com/, or sc-creator-profile:youtube.com/channel/...).",
     ),
   gscAccountId: accountIdSchema,
 } as const;
@@ -154,12 +181,14 @@ export const setSearchConsoleSiteTool = {
   config: {
     title: "Set project Search Console site",
     description:
-      "Binds a project to a verified Search Console property through a Google account the user already connected in the OpenSEO dashboard (gscAccountId from list_search_console_sites). The property must be visible to that account with verified access. Replaces the project's previous binding. Uses no credits. Requires permission to manage integrations.",
+      "Set which verified Search Console property a project reads, through a Google account the user already connected in the OpenSEO dashboard. Pass the siteUrl and gscAccountId from list_search_console_sites. Replaces the project's previous binding. Requires permission to manage integrations. Uses no credits.",
     inputSchema: setSiteInputSchema,
     outputSchema: z.looseObject({
       ok: z.boolean(),
       projectId: z.string(),
       siteUrl: z.string(),
+      platform: z.string().nullable().optional(),
+      platformHandle: z.string().nullable().optional(),
       gscAccountId: z.string(),
       connectedByEmail: z.string().nullable(),
       ...optionalMetaOutputSchema,
@@ -177,6 +206,10 @@ export const setSearchConsoleSiteTool = {
     });
     // Same activation signals as the dashboard's setGscSite.
     await markOnboardingMilestone(context.auth, "gscConnected");
+    await captureMetaSetupStep(
+      MetaSetupEvent.SearchConsoleConnected,
+      context.auth.organizationId,
+    );
     waitUntil(
       captureServerEvent({
         distinctId: context.auth.userId,
@@ -185,13 +218,23 @@ export const setSearchConsoleSiteTool = {
         properties: { project_id: args.projectId, source: "mcp" },
       }),
     );
+    const platformLabel = formatGscPlatformLabel({
+      platform: connection.platform,
+      handle: connection.platformHandle,
+    });
     return mcpResponse({
-      text: `Project ${args.projectId} is now bound to Search Console property ${connection.siteUrl} via Google account ${args.gscAccountId}${connection.connectedAccountEmail ? ` (${connection.connectedAccountEmail})` : ""}.`,
+      text: `Project ${args.projectId} is now bound to Search Console property ${connection.siteUrl}${platformLabel ? ` (${platformLabel})` : ""} via Google account ${args.gscAccountId}${connection.connectedAccountEmail ? ` (${connection.connectedAccountEmail})` : ""}.`,
       meta: buildProjectMeta(context, args.projectId),
       structuredContent: {
         ok: true,
         projectId: args.projectId,
         siteUrl: connection.siteUrl,
+        ...(connection.platform
+          ? {
+              platform: connection.platform,
+              platformHandle: connection.platformHandle ?? null,
+            }
+          : {}),
         gscAccountId: args.gscAccountId,
         connectedByEmail: connection.connectedAccountEmail,
       },
@@ -208,7 +251,7 @@ export const listGoogleAnalyticsPropertiesTool = {
   config: {
     title: "List Google Analytics properties",
     description:
-      "Lists the GA4 properties visible to each Google account the calling user has connected in the OpenSEO dashboard, and flags the one bound to the project. Use it to find the propertyId and accountId to pass to set_google_analytics_property. Cannot connect a new Google account; that happens on the project's Integrations page. Uses no credits. Read-only.",
+      "List the GA4 properties visible to each Google account the user has connected in the OpenSEO dashboard, and flag the one bound to the project. Use it to find the propertyId and accountId to pass to set_google_analytics_property. It cannot connect a new Google account: the user does that on the project's Integrations page. Uses no credits.",
     inputSchema: { projectId: projectIdSchema } as const,
     outputSchema: z.looseObject({
       ok: z.boolean(),
@@ -243,9 +286,10 @@ export const listGoogleAnalyticsPropertiesTool = {
           connection.propertyId === property.propertyId,
       })),
     }));
+    const integrationsPath = `/p/${args.projectId}/settings/integrations`;
     const text =
       accounts.length === 0
-        ? "No Google account with Google Analytics access is connected to this OpenSEO user. Connect one on the project's Integrations page in the dashboard."
+        ? `No Google account with Google Analytics access is connected to this OpenSEO user. Connect one here: ${buildDashboardUrl(context.baseUrl, integrationsPath)}`
         : accounts
             .map((grant) =>
               [
@@ -288,7 +332,7 @@ export const setGoogleAnalyticsPropertyTool = {
   config: {
     title: "Set project Google Analytics property",
     description:
-      "Binds a project to a GA4 property through a Google account the user already connected in the OpenSEO dashboard (ga4AccountId from list_google_analytics_properties). The property must be visible to that account. Replaces the project's previous binding. Uses no credits. Requires permission to manage integrations.",
+      "Set which GA4 property a project reads, through a Google account the user already connected in the OpenSEO dashboard. Pass the propertyId and ga4AccountId from list_google_analytics_properties. Replaces the project's previous binding. Requires permission to manage integrations. Uses no credits.",
     inputSchema: setPropertyInputSchema,
     outputSchema: z.looseObject({
       ok: z.boolean(),

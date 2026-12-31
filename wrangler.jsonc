@@ -3,7 +3,12 @@
   "name": "open-seo",
   "main": "src/server.ts",
   "compatibility_date": "2025-09-02",
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public",
+    // Keep hosted turns alive during pending work after the reader disconnects.
+    "durable_object_io_tasks_prevent_eviction",
+  ],
   "observability": {
     "enabled": true,
     // Spans are billed as observability events (free tier 200k/day); add a
@@ -48,14 +53,28 @@
       "binding": "LOCAL_RANK_WORKFLOW",
       "class_name": "LocalRankWorkflow",
     },
+    {
+      "name": "search-notifications-workflow",
+      "binding": "SEARCH_NOTIFICATIONS_WORKFLOW",
+      "class_name": "SearchNotificationsWorkflow",
+    },
+    {
+      "name": "weekly-report-workflow",
+      "binding": "WEEKLY_REPORT_WORKFLOW",
+      "class_name": "WeeklyReportWorkflow",
+    },
   ],
-  // Durable Object backing the SAM in-app agent (Agents SDK AIChatAgent). One
-  // instance per chat session; messages persist in the DO's SQLite.
+  // Account and project deletion still erase transcripts in the original namespace.
+  // Keep the binding and class name tied to that storage.
   // SQLite-backed classes must be declared in `migrations` below for the
   // wrangler/workerd surfaces (local dev, Docker self-host); Alchemy deploys
   // derive SQLite backing on their own.
   "durable_objects": {
     "bindings": [
+      {
+        "name": "AGENT_TURN",
+        "class_name": "AgentTurn",
+      },
       {
         "name": "SAM_CHAT",
         "class_name": "SamChatAgent",
@@ -65,8 +84,8 @@
   // The site-audit engine lives in the open-seo-audit aux worker
   // (wrangler.audit.jsonc), including the scratchpad DO — the DO cannot be
   // bound cross-script here (the Cloudflare API rejects deleting the class
-  // below while any binding still references its name). Cancel + GDPR
-  // erasure go through this service binding's AuditEngine entrypoint.
+  // below while any binding still references its name). Cancel + account
+  // deletion go through this service binding's AuditEngine entrypoint.
   "services": [
     {
       "binding": "AUDIT_ENGINE",
@@ -102,6 +121,10 @@
     {
       "tag": "v5",
       "deleted_classes": ["OnboardingChatAgent"],
+    },
+    {
+      "tag": "v6",
+      "new_sqlite_classes": ["AgentTurn"],
     },
   ],
   "triggers": {

@@ -6,7 +6,9 @@ The dashboard is the home for monitoring the current project's website. Research
 
 The dashboard has addressable Overview, Keywords and Backlinks tabs. Opening a tab mounts its detail view; inactive views do not fetch their data. Rank tracking remains in its existing workflow and is omitted from the dashboard.
 
-Overview keeps the existing onboarding checklist and completion rules. The checklist appears only on Overview.
+Overview shows the setup checklist until every step is done and nothing is saved for later. The checklist describes the workspace, not one project: a step done on any project counts on every project. The competitor and keyword steps complete the first time the workspace runs a domain overview or keyword research, from the research pages or an agent. An audit of any project completes the audit step, and the Site health card still offers a scan for a project without one. The agent step completes when an agent connects. Once an agent is connected, a skills step appears to point people to OpenSEO skills — opening a prefilled chat in ChatGPT or Claude when that web chat is connected, with a copyable prompt fallback otherwise. A skill-generated report on any project completes the skills step, and dismissing it also marks it complete. A skip applies to that person on every project in the workspace. The competitor, keyword, audit and agent steps can be skipped for now: they wait under "saved for later" until restored. Dismissing the skills, teammate or projects step marks it complete. The agent card above the checklist is separate from the agent step: dismissing the card hides only the card, for that person on every project in the workspace, and skipping the step leaves the card. Dismissals made before the two were split still hide both. The checklist appears only on Overview.
+
+Hiding the checklist after a fixed time, or for everyone who uses an agent, was considered. Both would hide it from people who still have steps left. Because agent research now completes the research steps, neither is needed.
 
 Overview includes new search queries and recent link activity. New referring domains take precedence over new backlinks. When the provider reports no new domains, the card shows new backlinks; when neither exists, it offers a path to the full backlink view. Domain discovery dates identify newly observed referring sites, rather than assuming every recently discovered link comes from a new domain.
 
@@ -16,7 +18,7 @@ Backlinks displays recently discovered links, recently checked lost links, and t
 
 Saving a website in the app starts its first 50-page audit with JavaScript rendering, subject to the account's audit capacity and rendering credits. Concurrent saves share one startup attempt. Existing audits are not restarted on later saves. A failed startup preserves the website and tells the user why the scan could not start. The overview Site health card links to Site Audit and shows the latest saved audit matching the project website, progress while running, and a manual scan action when no audit exists. Dashboard visits do not start audits.
 
-The unconnected Google Analytics card first asks whether the user uses GA4. Yes opens the existing connection flow. No permanently dismisses the optional card for that project and suggests using another analytics provider's MCP with their agent. Connecting GA4 later restores the data card.
+The unconnected Analytics card asks which analytics the user uses: Google Analytics or PostHog opens that provider's setup in place. Something else permanently dismisses the optional card for that project and suggests using that provider's MCP with their agent. Connecting either provider later restores the data card, which shows the active provider's own metrics (`specs/0023-analytics-providers.md`).
 
 ## Refresh behavior
 

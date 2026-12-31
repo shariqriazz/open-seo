@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PromptResearchStage } from "@/shared/ai-visibility";
 import { aiEngineSchema as engine } from "@/types/schemas/ai-visibility";
 import { optionalMetaOutputSchema } from "@/server/mcp/output-schemas";
 
@@ -15,6 +16,7 @@ const coverage = z.looseObject({
 });
 export const aiRunOutput = z.looseObject({
   id: text,
+  failureNotice: z.looseObject({ title: text, detail: text }).nullable(),
   status: z.enum(["queued", "running", "completed", "partial", "failed"]),
   trigger: z.enum(["baseline", "scheduled", "manual"]),
   ...coverage.shape,
@@ -39,17 +41,6 @@ export const aiTrackerOutput = z.looseObject({
     })
     .nullable(),
   topics: z.array(text),
-  prompts: z.array(
-    z.looseObject({
-      id: text,
-      text,
-      topic: text,
-      paused: flag,
-      archived: flag,
-      branded: flag,
-      hasResults: flag,
-    }),
-  ),
   brands: z.array(z.looseObject({ name: text, domain: text, own: flag })),
   engines: z.array(engine),
   capabilities: z.array(
@@ -62,7 +53,21 @@ export const aiTrackerOutput = z.looseObject({
       modelApi: flag,
     }),
   ),
+  previousMetricsRunId: text.optional(),
   recentRuns: z.array(aiRunOutput),
+  // Last: with many prompts, the text copy of this output is cut off here.
+  prompts: z.array(
+    z.looseObject({
+      id: text,
+      text,
+      topic: text,
+      paused: flag,
+      excludeFromMetrics: flag,
+      archived: flag,
+      branded: flag,
+      hasResults: flag,
+    }),
+  ),
 });
 export const aiCostOutput = z.looseObject({
   promptCount: count,
@@ -72,6 +77,7 @@ export const aiCostOutput = z.looseObject({
   costUsd: money,
   costCredits: money,
   runNowCostUsd: money,
+  baselineCostUsd: money.nullable(),
   runNowCostCredits: money,
   scheduleInterval: text,
   checksPerMonth: count,
@@ -86,6 +92,7 @@ const observation = z.looseObject({
   prompt: text,
   topic: text,
   branded: flag,
+  excludeFromMetrics: flag,
   engine,
   status: z.enum(["pending", "completed", "failed"]),
   brands: z.array(
@@ -262,6 +269,9 @@ export function aiToolOutput<T extends z.ZodType>(data: T) {
     });
 }
 export const aiPromptResearchOutput = z.looseObject({
+  running: flag,
+  stage: z.enum(PromptResearchStage).optional(),
+  partial: flag,
   keyword: text,
   prompts: z.array(
     z.looseObject({

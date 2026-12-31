@@ -1,14 +1,20 @@
 import { z } from "zod";
+import { AI_PROMPT_LIMIT } from "@/shared/ai-visibility";
 import { scheduleTimeSchema } from "./schedule-time";
 
 export const aiEngineSchema = z.enum([
   "chatgpt",
   "gemini",
   "google_ai_overview",
+  "google_ai_mode",
   "claude",
   "perplexity",
 ]);
 export const aiProjectSchema = z.object({ projectId: z.string().uuid() });
+// A project without a website names it when it starts setup.
+export const startAiResearchSetupSchema = aiProjectSchema.extend({
+  website: z.string().trim().min(1).max(2000).optional(),
+});
 const topicSchema = z.string().trim().min(1).max(100);
 const scheduleIntervalSchema = z
   .enum(["daily", "weekly", "monthly"])
@@ -60,12 +66,18 @@ export const aiTrackerPatchSchema = z.object({
           .describe(
             "Topic name that groups the prompt. New prompts default to General; edits without a topic keep the saved topic. Set it on an existing prompt to move the prompt; to rename a topic, move every prompt in it.",
           ),
+        excludeFromMetrics: z
+          .boolean()
+          .optional()
+          .describe(
+            "Collect answers at the usual cost but exclude them from visibility scores and rankings. Applies to future checks only.",
+          ),
         paused: z.boolean().optional(),
       }),
     )
-    .max(100)
+    .max(AI_PROMPT_LIMIT)
     .optional(),
-  archivePromptIds: z.array(z.string().uuid()).max(100).optional(),
+  archivePromptIds: z.array(z.string().uuid()).max(AI_PROMPT_LIMIT).optional(),
 });
 export const saveAiTrackerSchema = aiProjectSchema.extend(
   aiTrackerPatchSchema.shape,
@@ -79,10 +91,17 @@ export const estimateAiCostSchema = aiProjectSchema.extend({
   patch: aiTrackerPatchSchema
     .optional()
     .describe("Optional proposed changes to estimate before saving."),
-  promptIds: z.array(z.string().uuid()).min(1).max(100).optional(),
+  promptIds: z.array(z.string().uuid()).min(1).max(AI_PROMPT_LIMIT).optional(),
 });
 export const setAiScheduleSchema = aiProjectSchema.extend({
   enabled: z.boolean(),
+  maxBaselineCostUsd: z
+    .number()
+    .nonnegative()
+    .optional()
+    .describe(
+      "Required if enabling or changing the schedule starts a first check. Pass the approved baselineCostUsd from estimate_ai_visibility_cost. Defaults to 0.",
+    ),
   scheduleInterval: scheduleIntervalSchema
     .optional()
     .describe(
@@ -100,9 +119,9 @@ export const runAiCheckSchema = aiProjectSchema.extend({
     .positive()
     .max(100)
     .describe(
-      "The most the user approved for this one check: runNowCostUsd from estimate_ai_visibility_cost. The check is refused if its current cost is higher.",
+      "Spending ceiling for this one check: runNowCostUsd from estimate_ai_visibility_cost. The check is refused if its current cost is higher.",
     ),
-  promptIds: z.array(z.string().uuid()).min(1).max(100).optional(),
+  promptIds: z.array(z.string().uuid()).min(1).max(AI_PROMPT_LIMIT).optional(),
 });
 export const getAiRunSchema = aiProjectSchema.extend({
   runId: z.string().uuid(),
@@ -170,6 +189,9 @@ export const aiTrendSchema = aiProjectSchema.extend({
       "Length of each period. Compares the latest N days with the N days before.",
     ),
 });
+export const aiTrendBreakdownSchema = aiTrendSchema.extend({
+  end: z.iso.datetime({ precision: 3 }),
+});
 export const aiAnswerSchema = aiProjectSchema.extend({
   observationId: z.string().uuid(),
 });
@@ -187,3 +209,4 @@ export type AiPageResultsInput = z.infer<typeof aiPageResultsSchema>;
 export type AiSourcesInput = z.infer<typeof aiSourcesSchema>;
 export type AiExportInput = z.infer<typeof aiExportSchema>;
 export type AiTrendInput = z.infer<typeof aiTrendSchema>;
+export type AiTrendBreakdownInput = z.infer<typeof aiTrendBreakdownSchema>;

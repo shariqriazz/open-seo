@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Route as rankRoute } from "../src/routes/api/da-pa-checker";
 
 const bindings = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 vi.mock("cloudflare:workers", () => ({ env: bindings.value }));
@@ -168,6 +169,7 @@ describe("every free API protects cache hits and provider calls", () => {
     ["website-traffic-checker", { target: "openseo.so", locationCode: 2840 }],
     ["competitor-analysis", { competitor: "openseo.so", locationCode: 2840 }],
     ["spam-score-checker", { target: "openseo.so" }],
+    ["da-pa-checker", { target: "openseo.so" }],
     ["domain-age-checker", { domains: ["openseo.so"] }],
   ] as const;
   it.each(cases)(
@@ -256,6 +258,87 @@ describe("every free API protects cache hits and provider calls", () => {
   });
 });
 
+describe("DA PA Checker", () => {
+  const reserve = vi.fn();
+  beforeEach(() => {
+    bindings.value.DATAFORSEO_API_KEY = "test-key";
+    reserve.mockResolvedValue("allowed");
+    bindings.value.FREE_TOOL_BUDGET = { getByName: () => ({ reserve }) };
+    vi.stubGlobal("caches", {
+      default: { match: vi.fn(), put: vi.fn().mockResolvedValue(undefined) },
+    });
+  });
+
+  function checkRanks(target: string) {
+    const route = rankRoute as unknown as {
+      server: {
+        handlers: { POST: (args: { request: Request }) => Promise<Response> };
+      };
+    };
+    return route.server.handlers.POST({
+      request: new Request("https://openseo.so/api/da-pa-checker", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.2",
+        },
+        body: JSON.stringify({ target, turnstileToken: "token" }),
+      }),
+    });
+  }
+
+  it("rejects private report links before sending the access token anywhere", async () => {
+    const response = await checkRanks(
+      "https://openseo.so/seo-report/r/" + "a".repeat(32),
+    );
+    expect(response.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["http://www.example.com/Guide/?page=2", "example.com"],
+    ["https://www.gov.uk/find-a-job", "www.gov.uk"],
+  ])(
+    "checks %s and its domain in one task and matches ranks by target",
+    async (page, domain) => {
+      const items = [
+        { target: page, rank: 0 },
+        { target: domain, rank: 45 },
+      ];
+      fetchMock.mockImplementation(async (url: string) =>
+        url.endsWith("/siteverify")
+          ? Response.json({
+              success: true,
+              hostname: "openseo.so",
+              action: "free_tool",
+            })
+          : Response.json({
+              tasks: [{ status_code: 20000, result: [{ items }] }],
+            }),
+      );
+      const response = await checkRanks(page + "#intro");
+
+      expect(response.status).toBe(200);
+      expect(reserve).toHaveBeenCalledWith(
+        expect.objectContaining({ tool: "da-pa-checker", calls: 1 }),
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        "https://api.dataforseo.com/v3/backlinks/bulk_ranks/live",
+      );
+      expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual([
+        { targets: [domain, page], rank_scale: "one_hundred" },
+      ]);
+      expect(await response.json()).toEqual({
+        domain,
+        page,
+        domainRank: 45,
+        pageRank: 0,
+      });
+    },
+  );
+});
+
 describe("keyword discovery provider contracts", () => {
   const cases = [
     {
@@ -286,8 +369,13 @@ describe("keyword discovery provider contracts", () => {
       input: {
         keyword: "email marketing",
         include_clickstream_data: false,
-        include_seed_keyword: false,
+        include_seed_keyword: true,
         ignore_synonyms: true,
+      },
+      seed: {
+        keyword: "email marketing",
+        keyword_info: { search_volume: 5400 },
+        keyword_properties: { keyword_difficulty: 57 },
       },
       item: {
         keyword: "email marketing tools",
@@ -303,7 +391,7 @@ describe("keyword discovery provider contracts", () => {
   ];
   it.each(cases)(
     "$slug caps provider work and maps actual result fields",
-    async ({ slug, body, input, item, expected }) => {
+    async ({ slug, body, input, seed, item, expected }) => {
       bindings.value.DATAFORSEO_API_KEY = "test-key";
       const reserve = vi.fn().mockResolvedValue("allowed");
       bindings.value.FREE_TOOL_BUDGET = { getByName: () => ({ reserve }) };
@@ -323,7 +411,12 @@ describe("keyword discovery provider contracts", () => {
         )
         .mockResolvedValueOnce(
           Response.json({
-            tasks: [{ status_code: 20000, result: [{ items: [item] }] }],
+            tasks: [
+              {
+                status_code: 20000,
+                result: [{ seed_keyword_data: seed, items: [item] }],
+              },
+            ],
           }),
         );
       const { Route } = await import(`../src/routes/api/${slug}.ts`);
@@ -344,6 +437,13 @@ describe("keyword discovery provider contracts", () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({
         locationCode: 2840,
+        ...(seed && {
+          seed: {
+            keyword: "email marketing",
+            searchVolume: 5400,
+            difficulty: 57,
+          },
+        }),
         keywords: [expected],
       });
       expect(reserve.mock.calls[0][0]).toMatchObject({ tool: slug, calls: 1 });

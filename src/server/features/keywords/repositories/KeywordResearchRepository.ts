@@ -11,9 +11,12 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { db } from "@/db";
-import { runBatch } from "@/db/runBatch";
+import { chunk as chunkRows } from "remeda";
+import { rowsPerInsert } from "@/db/bulkInsert";
+import { executeInBatches, runBatch } from "@/db/runBatch";
 import {
   keywordMetrics,
+  projects,
   savedKeywordTagAssignments,
   savedKeywords,
 } from "@/db/schema";
@@ -58,52 +61,49 @@ type SavedKeywordListRow = {
   tags: SavedKeywordTagRecord[];
 };
 
-async function upsertKeywordMetric(params: {
-  projectId: string;
-  keyword: string;
-  locationCode: number;
-  languageCode: string;
-  searchVolume: number | null;
-  cpc: number | null;
-  competition: number | null;
-  keywordDifficulty: number | null;
-  intent: string | null;
-  monthlySearchesJson: string;
-}) {
-  const fetchedAt = new Date().toISOString();
+type Metric = Omit<KeywordMetricRecord, "id" | "fetchedAt">;
 
-  await db
-    .insert(keywordMetrics)
-    .values({
-      projectId: params.projectId,
-      keyword: params.keyword,
-      locationCode: params.locationCode,
-      languageCode: params.languageCode,
-      searchVolume: params.searchVolume,
-      cpc: params.cpc,
-      competition: params.competition,
-      keywordDifficulty: params.keywordDifficulty,
-      intent: params.intent,
-      monthlySearches: params.monthlySearchesJson,
-      fetchedAt,
-    })
-    .onConflictDoUpdate({
-      target: [
-        keywordMetrics.projectId,
-        keywordMetrics.keyword,
-        keywordMetrics.locationCode,
-        keywordMetrics.languageCode,
-      ],
-      set: {
-        searchVolume: params.searchVolume,
-        cpc: params.cpc,
-        competition: params.competition,
-        keywordDifficulty: params.keywordDifficulty,
-        intent: params.intent,
-        monthlySearches: params.monthlySearchesJson,
-        fetchedAt,
-      },
-    });
+/** Store one project's metrics in a single market. A multi-row Postgres
+ * upsert must never target the same keyword twice in one statement. */
+async function upsertKeywordMetrics(
+  market: Pick<Metric, "projectId" | "locationCode" | "languageCode">,
+  metrics: Omit<Metric, keyof typeof market>[],
+) {
+  if (!metrics.length) return;
+  const { projectId, locationCode, languageCode } = market;
+  const fetchedAt = new Date().toISOString();
+  const unique = new Map(metrics.map((metric) => [metric.keyword, metric]));
+  const size = rowsPerInsert(keywordMetrics);
+  await executeInBatches(chunkRows([...unique.values()], size), (tx, rows) =>
+    tx
+      .insert(keywordMetrics)
+      .values(
+        rows.map((row) => ({
+          ...row,
+          projectId,
+          locationCode,
+          languageCode,
+          fetchedAt,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: [
+          keywordMetrics.projectId,
+          keywordMetrics.keyword,
+          keywordMetrics.locationCode,
+          keywordMetrics.languageCode,
+        ],
+        set: {
+          searchVolume: sql`excluded.search_volume`,
+          cpc: sql`excluded.cpc`,
+          competition: sql`excluded.competition`,
+          keywordDifficulty: sql`excluded.keyword_difficulty`,
+          intent: sql`excluded.intent`,
+          monthlySearches: sql`excluded.monthly_searches`,
+          fetchedAt: sql`excluded.fetched_at`,
+        },
+      }),
+  );
 }
 
 async function countSavedKeywords(projectId: string) {
@@ -122,18 +122,16 @@ async function saveKeywordsToProject(params: {
 }): Promise<SavedKeywordRecord[]> {
   if (params.keywords.length === 0) return [];
 
+  const rows = params.keywords.map((keyword) => ({
+    id: crypto.randomUUID(),
+    projectId: params.projectId,
+    keyword,
+    locationCode: params.locationCode,
+    languageCode: params.languageCode,
+  }));
   await runBatch((tx) =>
-    params.keywords.map((keyword) =>
-      tx
-        .insert(savedKeywords)
-        .values({
-          id: crypto.randomUUID(),
-          projectId: params.projectId,
-          keyword,
-          locationCode: params.locationCode,
-          languageCode: params.languageCode,
-        })
-        .onConflictDoNothing(),
+    chunkRows(rows, rowsPerInsert(savedKeywords)).map((batch) =>
+      tx.insert(savedKeywords).values(batch).onConflictDoNothing(),
     ),
   );
 
@@ -309,6 +307,18 @@ async function listSavedKeywordsByProject(
   };
 }
 
+// Saved keywords across every project the organization owns.
+async function countSavedKeywordsForOrganization(
+  organizationId: string,
+): Promise<number> {
+  const [row] = await db
+    .select({ value: count() })
+    .from(savedKeywords)
+    .innerJoin(projects, eq(projects.id, savedKeywords.projectId))
+    .where(eq(projects.organizationId, organizationId));
+  return row?.value ?? 0;
+}
+
 async function listSavedKeywordRowsByKeywords(params: {
   projectId: string;
   keywords: string[];
@@ -362,9 +372,11 @@ async function removeSavedKeywords(
 }
 
 export const KeywordResearchRepository = {
-  upsertKeywordMetric,
+  upsertKeywordMetrics,
   countSavedKeywords,
   saveKeywordsToProject,
+  countSavedKeywordsForOrganization,
+  listSavedKeywordRowsByKeywords,
   listSavedKeywordsByProject,
   addTagsToSavedKeywords: SavedKeywordTagsRepository.addTagsToSavedKeywords,
   replaceTagsForSavedKeywords:

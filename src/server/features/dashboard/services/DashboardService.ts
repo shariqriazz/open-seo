@@ -1,28 +1,39 @@
+import type { AuditStatus } from "@/shared/audit-status";
 import { ProjectRepository } from "@/server/features/projects/repositories/ProjectRepository";
 import { sort } from "remeda";
 import { safeHostname } from "@/shared/safe-url";
 import { ActivationRepository } from "@/server/features/activation/repositories/ActivationRepository";
 import { AuditRepository } from "@/server/features/audit/repositories/AuditRepository";
 import { getIssueTypePageCountsForAudit } from "@/server/features/audit/repositories/auditSummaryQueries";
-import { Ga4ConnectionRepository } from "@/server/features/ga4/repositories/Ga4ConnectionRepository";
+import { AnalyticsConnectionService } from "@/server/features/analytics/services/AnalyticsConnectionService";
+import { AnalyticsProvider } from "@/shared/analytics";
 import { GscConnectionRepository } from "@/server/features/gsc/repositories/GscConnectionRepository";
+import { ReportRepository } from "@/server/features/reports/repositories/ReportRepository";
 
 export type DashboardActivation = {
   domain: string | null;
+  /** Older open tabs still read this shape when they refetch on focus. */
   ga4: {
     connected: boolean;
     propertyDisplayName: string | null;
+    cardDismissedAt: string | null;
+  };
+  analytics: {
+    provider: AnalyticsProvider | null;
     cardDismissedAt: string | null;
   };
   gsc: { connected: boolean; siteUrl: string | null };
   mcp: {
     authorizedAt: string | null;
     firstToolCallAt: string | null;
-    cardDismissedAt: string | null;
+    // The agent cards above the checklist, separate from the agent step.
+    cardDismissed: boolean;
   };
-  competitorClickedAt: string | null;
-  keywordsClickedAt: string | null;
+  // Workspace-wide: research, audits, and skill reports on any project count.
+  competitorResearchedAt: string | null;
+  keywordsResearchedAt: string | null;
   hasAudit: boolean;
+  hasSkillReport: boolean;
   hasMultipleProjects: boolean;
   hasTeammate: boolean;
   dismissedSteps: string[];
@@ -30,7 +41,7 @@ export type DashboardActivation = {
 
 export type DashboardAuditSummary = {
   id: string;
-  status: "running" | "completed" | "failed";
+  status: AuditStatus;
   pagesCrawled: number;
   // The crawl's page limit; small sites finish below it.
   pagesTotal: number;
@@ -56,44 +67,56 @@ async function getActivation(input: {
   domain: string | null;
 }): Promise<DashboardActivation> {
   const [
-    ga4,
+    analytics,
     gsc,
     orgActivation,
     projectActivation,
     projectCount,
     hasTeammate,
-    dismissed,
-    latestAudit,
+    dismissals,
+    research,
+    hasAudit,
+    hasSkillReport,
   ] = await Promise.all([
-    Ga4ConnectionRepository.getByProjectId(input.projectId),
+    AnalyticsConnectionService.listProjectAnalytics(input.projectId),
     GscConnectionRepository.getByProjectId(input.projectId),
     ActivationRepository.getOrganizationActivation(input.organizationId),
     ActivationRepository.getProjectActivation(input.projectId),
     ProjectRepository.countProjects(input.organizationId),
     ActivationRepository.hasTeammate(input.organizationId),
-    ActivationRepository.getDismissedSteps(input.userId, input.projectId),
-    AuditRepository.getLatestAuditForProject(input.projectId),
+    ActivationRepository.getDismissals(input),
+    ActivationRepository.getWorkspaceResearch(input.organizationId),
+    AuditRepository.hasAuditInOrganization(input.organizationId),
+    ReportRepository.hasSkillReportInOrganization(input.organizationId),
   ]);
 
+  const ga4 = analytics.connected.find(
+    (connection) => connection.provider === AnalyticsProvider.GoogleAnalytics,
+  );
   return {
     domain: input.domain,
     hasMultipleProjects: projectCount > 1,
     hasTeammate,
-    dismissedSteps: dismissed.map((row) => row.step),
+    dismissedSteps: dismissals.skippedSteps,
     ga4: {
-      connected: ga4 !== null,
-      propertyDisplayName: ga4?.propertyDisplayName ?? null,
-      cardDismissedAt: projectActivation?.ga4CardDismissedAt ?? null,
+      connected: !!ga4,
+      propertyDisplayName: ga4?.siteName ?? null,
+      cardDismissedAt: projectActivation?.analyticsCardDismissedAt ?? null,
+    },
+    analytics: {
+      provider: analytics.active?.provider ?? null,
+      cardDismissedAt: projectActivation?.analyticsCardDismissedAt ?? null,
     },
     gsc: { connected: gsc !== null, siteUrl: gsc?.siteUrl ?? null },
     mcp: {
       authorizedAt: orgActivation?.firstMcpAuthorizedAt ?? null,
       firstToolCallAt: orgActivation?.firstMcpToolCallAt ?? null,
-      cardDismissedAt: projectActivation?.mcpCardDismissedAt ?? null,
+      cardDismissed: dismissals.agentCardDismissed,
     },
-    competitorClickedAt: projectActivation?.competitorStepClickedAt ?? null,
-    keywordsClickedAt: projectActivation?.keywordStepClickedAt ?? null,
-    hasAudit: latestAudit != null,
+    competitorResearchedAt: research.competitorResearchedAt,
+    keywordsResearchedAt: research.keywordResearchedAt,
+    hasAudit,
+    hasSkillReport,
   };
 }
 

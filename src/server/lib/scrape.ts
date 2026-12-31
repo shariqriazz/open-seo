@@ -1,10 +1,4 @@
-// Lightweight, dependency-free site reading shared by the chat agents
-// (onboarding + SAM): discover URLs from the sitemap (falling back to the
-// homepage) and extract readable text from each page via plain fetch. This is
-// enough to let the model infer what a site does. JS-heavy sites degrade
-// gracefully (less text); a Browser Rendering upgrade can slot in behind this
-// same interface later.
-
+// Website research reads the homepage and representative sitemap pages.
 import { publicFetch } from "@/server/lib/public-fetch";
 import { normalizeAndValidateStartUrl } from "@/server/lib/audit/url-policy";
 import { RenderedPageService } from "@/server/lib/audit/rendered-page";
@@ -12,6 +6,9 @@ import { getContextFetch } from "@/server/lib/provider-access";
 import type { RenderUsage } from "@/shared/audit-rendering";
 
 const MAX_PAGES = 5;
+// A sitemap index can list hundreds of child sitemaps; the first few are enough
+// to find a site's representative pages.
+const MAX_CHILD_SITEMAPS = 3;
 const PER_PAGE_CHAR_LIMIT = 4000;
 const FETCH_TIMEOUT_MS = 10_000;
 // Covers chains like https://apex -> http://www -> https://www.
@@ -36,7 +33,9 @@ type SiteReadResult = {
 export async function readBoundedText(
   response: Response,
 ): Promise<string | null> {
-  const reader = response.body?.getReader();
+  // The Workers types leave a body's chunks as `any`; they are bytes.
+  const body = response.body as ReadableStream<Uint8Array> | null;
+  const reader = body?.getReader();
   if (!reader) return null;
   const decoder = new TextDecoder();
   let result = "";
@@ -112,24 +111,55 @@ async function fetchText(
 }
 
 /**
- * Pulls page URLs from a sitemap body. Resolves relative/protocol-relative
- * <loc> entries against the origin and keeps same-origin HTML pages only. Nested
- * sitemap files (a sitemap index) are skipped rather than fetched as pages —
- * good enough for v1; we fall back to the homepage if nothing usable is found.
+ * Pulls the <loc> entries from a sitemap body: page URLs from a urlset, child
+ * sitemap URLs from a sitemap index. Resolves relative/protocol-relative
+ * entries against the origin and keeps same-origin ones only.
  */
-function parseSitemapUrls(xml: string, origin: string): string[] {
+function parseSitemapLocs(xml: string, origin: string): string[] {
   const urls: string[] = [];
   const regex = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(xml)) !== null) {
-    let resolved: string;
+    let resolved: URL;
     try {
-      resolved = new URL(match[1], origin).toString();
+      resolved = new URL(match[1], origin);
     } catch {
       continue;
     }
-    if (resolved.startsWith(origin) && !resolved.endsWith(".xml")) {
-      urls.push(resolved);
+    if (resolved.origin === origin) {
+      urls.push(resolved.toString());
+    }
+  }
+  return urls;
+}
+
+function isSitemapIndex(xml: string): boolean {
+  return /<sitemapindex\b/i.test(xml);
+}
+
+/**
+ * Page URLs from the site's /sitemap.xml. When that is a sitemap index, reads
+ * its first few same-origin child sitemaps (not nested indexes) until `limit`
+ * pages are found.
+ */
+async function discoverSitemapUrls(
+  origin: string,
+  limit: number,
+): Promise<string[]> {
+  const sitemap = await fetchText(`${origin}/sitemap.xml`);
+  if (!sitemap) return [];
+  if (!isSitemapIndex(sitemap)) return parseSitemapLocs(sitemap, origin);
+
+  const urls: string[] = [];
+  const children = parseSitemapLocs(sitemap, origin).slice(
+    0,
+    MAX_CHILD_SITEMAPS,
+  );
+  for (const child of children) {
+    if (urls.length >= limit) break;
+    const childSitemap = await fetchText(child);
+    if (childSitemap && !isSitemapIndex(childSitemap)) {
+      urls.push(...parseSitemapLocs(childSitemap, origin));
     }
   }
   return urls;
@@ -179,79 +209,40 @@ async function scrapePage(
     return null;
   }
   // Extracted titles and shortened text can retain their entire source string
-  // in V8. Detach them before pages accumulate in results or chat transcripts.
+  // in V8. Detach them before pages accumulate in results.
   return structuredClone({ url, title: extractTitle(html), text });
 }
 
-/**
- * Reads a specific list of page URLs as plain text — used when the caller names
- * exact pages (the user's own or a competitor's) rather than asking us to
- * discover a site. Each URL is independently run through the SSRF guard, so a
- * blocked or unreachable URL is skipped rather than failing the batch.
- * With `contextUsage`, pages the plain fetch can't read are read through Context.
- */
-export async function readPages(
-  urls: string[],
-  maxPages: number = MAX_PAGES,
-  contextUsage?: RenderUsage,
-): Promise<SiteReadResult> {
-  const pages: ScrapedPage[] = [];
-  for (const rawUrl of urls.slice(0, maxPages)) {
-    let url: string;
-    try {
-      // Re-validates host, blocks private/metadata IPs, does DoH DNS resolution.
-      url = await normalizeAndValidateStartUrl(rawUrl);
-    } catch {
-      continue; // blocked or unparseable URL
-    }
-    const page = await scrapePage(url, contextUsage);
-    if (page) {
-      pages.push(page);
-    }
-  }
-
-  return { pages, blocked: pages.length === 0 };
-}
-
-/**
- * Lists a site's page URLs without reading them: the homepage plus what the
- * sitemap declares, capped at `limit`. Lets an agent see what a site has and
- * choose which pages to read (readPages) instead of blindly taking the first N.
- */
-export async function discoverSiteUrls(
-  domain: string,
-  limit: number,
-): Promise<{ urls: string[]; blocked: boolean }> {
-  let rootUrl: string;
-  try {
-    rootUrl = await normalizeAndValidateStartUrl(domain);
-  } catch {
-    // Blocked (private/metadata host) or unparseable domain — nothing to list.
-    return { urls: [], blocked: true };
-  }
-  const origin = new URL(rootUrl).origin;
-
-  const sitemap = await fetchText(`${origin}/sitemap.xml`);
-  const discovered = sitemap ? parseSitemapUrls(sitemap, origin) : [];
-  const urls = [rootUrl, ...discovered.filter((url) => url !== rootUrl)];
-  return { urls: urls.slice(0, limit), blocked: false };
-}
-
-/**
- * Discovers a site's representative URLs (homepage + sitemap) and reads them.
- * Just URL discovery on top of readPages, which does the validated fetching.
- */
+/** Read the homepage and representative pages from its sitemap. */
 export async function readSite(
   domain: string,
   maxPages: number = MAX_PAGES,
   contextUsage?: RenderUsage,
 ): Promise<SiteReadResult> {
-  const discovered = await discoverSiteUrls(domain, maxPages);
-  if (discovered.blocked) {
+  let rootUrl: string;
+  try {
+    rootUrl = await normalizeAndValidateStartUrl(domain);
+  } catch {
     return { pages: [], blocked: true };
   }
-  const site = await readPages(discovered.urls, maxPages, contextUsage);
-  const root = new URL(discovered.urls[0]);
+
+  const root = new URL(rootUrl);
+  const discovered =
+    maxPages > 1 ? await discoverSitemapUrls(root.origin, maxPages) : [];
+  const urls = [rootUrl, ...discovered.filter((url) => url !== rootUrl)];
+  const pages: ScrapedPage[] = [];
+  for (const rawUrl of urls.slice(0, maxPages)) {
+    // Revalidate each target after sitemap discovery and before fetching.
+    let url: string;
+    try {
+      url = await normalizeAndValidateStartUrl(rawUrl);
+    } catch {
+      continue;
+    }
+    const page = await scrapePage(url, contextUsage);
+    if (page) pages.push(page);
+  }
+  const site = { pages, blocked: pages.length === 0 };
   if (!site.blocked || root.hostname.startsWith("www.")) return site;
   // Some sites only serve their www host (e.g. the bare domain's TLS
   // certificate is missing), so retry there before giving up.

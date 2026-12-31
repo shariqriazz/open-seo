@@ -1,31 +1,13 @@
-import type { CsvValue } from "@/client/lib/csv";
-import { KEYWORD_RESEARCH_HEADERS } from "@/client/features/keywords/state/keywordControllerActions";
-import type { SavedKeywordRow } from "@/types/keywords";
+import type { KeywordIntent } from "@/types/keywords";
 import type { GetSavedKeywordsInput } from "@/types/schemas/keywords";
 
+export const COMPACT_WIDTH = 640;
 export const SAVED_KEYWORD_PAGE_SIZES = [50, 100, 250] as const;
-export const SAVED_KEYWORD_EXPORT_HEADERS = [
-  ...KEYWORD_RESEARCH_HEADERS,
-  "Tags",
-  "Fetched At",
-];
-
-export function savedKeywordExportRow(row: SavedKeywordRow): CsvValue[] {
-  return [
-    row.keyword,
-    row.searchVolume ?? "",
-    row.cpc ?? "",
-    row.competition ?? "",
-    row.keywordDifficulty ?? "",
-    row.intent ?? "",
-    row.tags.map((tag) => tag.name).join(", "),
-    row.fetchedAt ?? "",
-  ];
-}
+type SavedKeywordSort = GetSavedKeywordsInput["sort"];
 
 export function toSavedKeywordSort(
   value: string | undefined,
-): GetSavedKeywordsInput["sort"] {
+): SavedKeywordSort {
   if (
     value === "keyword" ||
     value === "searchVolume" ||
@@ -39,12 +21,33 @@ export function toSavedKeywordSort(
   return "createdAt";
 }
 
-export function formatSavedKeywordNumber(value: number | null | undefined) {
-  if (value == null) return "-";
-  return new Intl.NumberFormat().format(value);
+export function toKeywordIntent(value: string | null): KeywordIntent {
+  switch (value) {
+    case "informational":
+    case "commercial":
+    case "transactional":
+    case "navigational":
+      return value;
+    default:
+      return "unknown";
+  }
 }
 
-export function formatSavedKeywordDate(value: string | null | undefined) {
-  if (!value) return "-";
-  return new Date(value).toLocaleDateString();
+const dayFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+});
+const dayYearFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+/** "Today", "Nov 3", or "Nov 3, 2025" outside this year. */
+export function formatFetchedDate(value: string, now = new Date()) {
+  const date = new Date(value);
+  if (date.toDateString() === now.toDateString()) return "Today";
+  return date.getFullYear() === now.getFullYear()
+    ? dayFormat.format(date)
+    : dayYearFormat.format(date);
 }

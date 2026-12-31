@@ -23,6 +23,12 @@ vi.mock("@/server/features/reports/repositories/ReportRepository", () => ({
   ReportRepository: mocks,
 }));
 vi.mock("@/server/lib/posthog", () => ({ captureServerEvent: vi.fn() }));
+// No request context here, so runAfterResponse awaits the capture.
+vi.mock("cloudflare:workers", () => ({
+  waitUntil: () => {
+    throw new Error("waitUntil() called outside a request context");
+  },
+}));
 vi.mock("@/server/lib/runtime-env", () => ({
   usesBetterAuthServer: vi.fn(),
 }));
@@ -42,6 +48,11 @@ const save = (
     createdByUserId: "user_1",
     ...overrides,
   });
+
+const grid = (label: string) =>
+  `<figure data-widget="rank-grid"><script type="application/json">{"keywords":[{"keyword":"${label}","points":[]}]}</script></figure>`;
+const gridReport = (label: string) =>
+  `<html>${grid("First")}${grid(label)}</html>`;
 
 const storedReport = {
   id: "report_1",
@@ -66,6 +77,27 @@ describe("saveReport", () => {
     mocks.getReport.mockResolvedValue(storedReport);
   });
 
+  it("rejects a truncated grid before inserting a report", async () => {
+    const truncated =
+      '<html><figure data-widget="rank-grid"><script type="application/json">{"keywords":[</script></figure></html>';
+    await expect(save({ html: truncated })).rejects.toThrow("valid JSON");
+    expect(mocks.insertReport).not.toHaveBeenCalled();
+  });
+
+  it("keeps the previous copy until all grid labels are safely serialized", async () => {
+    for (const label of ["Sample </ScRiPt> label", "Sample < 5"]) {
+      await expect(
+        save({ reportId: "report_1", html: gridReport(label) }),
+      ).rejects.toThrow("valid JSON");
+    }
+    expect(mocks.updateReportContent).not.toHaveBeenCalled();
+    const escaped = gridReport("Sample \\u003c/script> label");
+    await save({ reportId: "report_1", html: escaped });
+    expect(mocks.updateReportContent).toHaveBeenCalledWith(
+      expect.objectContaining({ html: escaped }),
+    );
+  });
+
   it("updates in place, keeping the stored skill and attribution", async () => {
     const result = await save({ reportId: "report_1", title: "New title" });
 
@@ -74,6 +106,8 @@ describe("saveReport", () => {
       title: "New title",
       created: false,
       htmlBytes: html.length,
+      currentFormat: false,
+      skillsOutdated: true,
     });
     expect(mocks.insertReport).not.toHaveBeenCalled();
     // Exact payload: the attribution columns are absent, so an overwrite keeps
@@ -82,11 +116,13 @@ describe("saveReport", () => {
     expect(mocks.updateReportContent).toHaveBeenCalledWith({
       reportId: "report_1",
       projectId: "project_1",
+      expectedShareToken: null,
       title: "New title",
       summary: "One clear verdict.",
       html,
       skill: "seo-audit",
       sizeBytes: html.length,
+      skillsOutdated: true,
     });
   });
 
@@ -200,6 +236,7 @@ describe("deleteReport", () => {
 });
 
 describe("sharing", () => {
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
   const share = () =>
     ReportService.shareReport({
       projectId: "project_1",

@@ -21,9 +21,14 @@ export const DISCOVERY_STEP: WorkflowStepConfig = {
   timeout: "4 minutes",
 };
 
-/** One crawl chunk: ~90s soft crawl deadline + persistence headroom. */
+/**
+ * One crawl chunk: ~90s soft crawl deadline + persistence headroom. Workflows
+ * now and then loses an attempt whose code finished (WorkflowInternalError),
+ * and a long audit runs enough chunks to hit two losses in a row, so one
+ * retry is not enough. Chunk writes are idempotent.
+ */
 export const CRAWL_CHUNK_STEP: WorkflowStepConfig = {
-  retries: { limit: 1, delay: "10 seconds", backoff: "constant" },
+  retries: { limit: 3, delay: "10 seconds", backoff: "constant" },
   timeout: "5 minutes",
 };
 
@@ -39,10 +44,12 @@ export const LIGHTHOUSE_FETCH_STEP: WorkflowStepConfig = {
 /**
  * Confirms a rendered audit's credit lock. Finalizing a lock twice is refused,
  * so a replay must not run it again; a failed settlement expires on its own.
+ * Each of its (up to two) finalizes can wait out an Autumn outage of about 90
+ * seconds.
  */
 export const SETTLE_RENDERING_STEP: WorkflowStepConfig = {
   retries: { limit: 0, delay: "1 second" },
-  timeout: "1 minute",
+  timeout: "5 minutes",
 };
 
 /** R2 + DB persistence is idempotent and safe to retry after the paid step. */

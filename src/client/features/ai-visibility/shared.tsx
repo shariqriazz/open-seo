@@ -1,12 +1,16 @@
 import { useEffect, useRef } from "react";
-import { Link } from "@tanstack/react-router";
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
-import { QueryError } from "@/client/components/QueryState";
-import { Spinner } from "@/client/components/Spinner";
-import { Badge } from "@/client/components/ui/badge";
-import { Button } from "@/client/components/ui/button";
-import { Progress } from "@/client/components/ui/progress";
+import { WarningIcon, ArrowClockwiseIcon } from "@phosphor-icons/react";
+import {
+  Spinner as OpticSpinner,
+  SkeletonRows,
+} from "@/client/components/optic";
+import { GetCreditsButton } from "@/client/features/billing/InsufficientCreditsError";
+import { PaidSearchActions } from "@/client/features/billing/PaidSearchActions";
+import {
+  getErrorCode,
+  getStandardErrorMessage,
+} from "@/client/lib/error-messages";
 import {
   getAiResearchSetup,
   getAiVisibilityRun,
@@ -15,14 +19,22 @@ import {
   getAiVisibilityResults,
   listAiResearchKeywords,
 } from "@/serverFunctions/ai-visibility";
-import type { AiRun, AiTrackerState } from "@/shared/ai-visibility";
+import { isHostedClientAuthMode } from "@/lib/auth-mode";
+import {
+  aiCheckDuration,
+  aiMoney,
+  type AiCostEstimate,
+  type AiRun,
+  type AiTrackerState,
+  type AiTrend,
+} from "@/shared/ai-visibility";
 
 export const aiVisibilityKey = (projectId: string) => [
   "aiVisibility",
   projectId,
 ];
 
-const isRunPending = (run: AiRun | null | undefined) =>
+export const isRunPending = (run: AiRun | null | undefined) =>
   run?.status === "running" || run?.status === "queued";
 
 export const aiTrackerQueryOptions = (projectId: string) =>
@@ -33,12 +45,14 @@ export const aiTrackerQueryOptions = (projectId: string) =>
       const state = await getAiVisibilityTracker({ data: { projectId } });
       // Answers, trend and sources read while a run was collecting are
       // incomplete, wherever they were read (a hover preload, another tab), so
-      // the read that first sees the run finish refreshes them.
+      // refresh them at completion and when late answers arrive.
       const finished = state.recentRuns.some(
         (run) =>
           !isRunPending(run) &&
           before?.recentRuns.some(
-            (prior) => prior.id === run.id && isRunPending(prior),
+            (prior) =>
+              prior.id === run.id &&
+              (isRunPending(prior) || prior.completed !== run.completed),
           ),
       );
       if (finished) {
@@ -70,9 +84,10 @@ export const aiResearchKeywordsQueryOptions = (projectId: string) =>
     queryFn: () => listAiResearchKeywords({ data: { projectId } }),
   });
 
-export type AiTrendDays = 7 | 28 | 90;
+/** Long enough to show a trend on a weekly schedule. */
+export { DEFAULT_AI_TREND_DAYS } from "./TrackingOverview";
 
-export const aiTrendQueryOptions = (projectId: string, days: AiTrendDays) =>
+export const aiTrendQueryOptions = (projectId: string, days: AiTrend["days"]) =>
   queryOptions({
     queryKey: [...aiVisibilityKey(projectId), "results", "trend", days],
     queryFn: () => getAiVisibilityTrend({ data: { projectId, days } }),
@@ -120,7 +135,7 @@ export function useAiRunProgress(projectId: string, initialRun: AiRun | null) {
     queryFn: () => getAiVisibilityRun({ data: { projectId, runId: runId! } }),
     enabled: Boolean(runId),
     initialData: initialRun ?? undefined,
-    // A finished run never changes, so only an unfinished one is read again.
+    // Late answers can change a partial or failed run after the tracker refreshes.
     staleTime: (current) => (isRunPending(current.state.data) ? 0 : Infinity),
     refetchInterval: (current) => {
       const run = current.state.data;
@@ -129,7 +144,10 @@ export function useAiRunProgress(projectId: string, initialRun: AiRun | null) {
         : false;
     },
   });
-  const run = query.data ?? initialRun;
+  const run =
+    initialRun && !isRunPending(initialRun)
+      ? initialRun
+      : (query.data ?? initialRun);
   const previous = useRef(run);
   // Refresh what an unfinished run writes as its answers arrive. Once it
   // finishes, re-read the tracker, which sees the finish and refreshes the
@@ -157,114 +175,147 @@ export function useAiRunProgress(projectId: string, initialRun: AiRun | null) {
   return { run, error: query.error };
 }
 
+/**
+ * A failed load or save, as a strip with a retry. Out of credits, a retry
+ * can't succeed, so it offers credits instead.
+ */
 export function AiQueryError({
   error,
   retry,
+  retrying = false,
 }: {
   error: unknown;
   retry?: () => void;
+  retrying?: boolean;
 }) {
+  const outOfCredits = getErrorCode(error) === "INSUFFICIENT_CREDITS";
   return (
-    <QueryError
-      error={error}
-      fallback="Could not load AI visibility. Please try again."
-      onRetry={retry}
-    />
-  );
-}
-
-export function AiLoading() {
-  return (
-    <div className="flex justify-center py-12">
-      <Spinner size="sm" label="Loading AI visibility…" />
+    <div className="o-error-strip av-error" role="alert">
+      <WarningIcon aria-hidden />
+      <span>
+        {outOfCredits
+          ? "You're out of credits."
+          : getStandardErrorMessage(
+              error,
+              "Could not load AI visibility. Please try again.",
+            )}
+      </span>
+      {outOfCredits ? (
+        <GetCreditsButton />
+      ) : retry ? (
+        <button
+          type="button"
+          className="o-btn o-btn-secondary o-sm"
+          disabled={retrying}
+          onClick={retry}
+        >
+          {retrying ? (
+            <OpticSpinner size="xs" />
+          ) : (
+            <ArrowClockwiseIcon aria-hidden />
+          )}
+          Try again
+        </button>
+      ) : null}
     </div>
   );
 }
 
-export function AiMatchBadge({
-  value,
-  positive = "Mentioned",
+/** A page or panel that couldn't load at all: icon, title, reason, retry. */
+export function AiLoadFailed({
+  title,
+  error,
+  retry,
+  retryAfterTopUp,
+  retrying = false,
 }: {
-  value: boolean;
-  positive?: "Mentioned" | "Cited";
+  title: string;
+  error: unknown;
+  retry: () => void;
+  retryAfterTopUp?: boolean;
+  retrying?: boolean;
 }) {
+  if (getErrorCode(error) === "INSUFFICIENT_CREDITS")
+    return (
+      <div className="o-msg" role="alert">
+        <span className="o-ic o-warn">
+          <WarningIcon aria-hidden />
+        </span>
+        <h3>You're out of credits</h3>
+        <div className="o-actions">
+          <PaidSearchActions
+            outOfCredits
+            onRetry={retryAfterTopUp ? retry : undefined}
+            retrying={retrying}
+          />
+        </div>
+      </div>
+    );
   return (
-    <Badge variant={value ? "success" : "secondary"}>
-      {value ? positive : positive === "Cited" ? "Not cited" : "Not mentioned"}
-    </Badge>
+    <div className="o-msg" role="alert">
+      <span className="o-ic o-bad">
+        <WarningIcon aria-hidden />
+      </span>
+      <h3>{title}</h3>
+      <p>
+        {getStandardErrorMessage(
+          error,
+          "Could not load AI visibility. Please try again.",
+        )}
+      </p>
+      <div className="o-actions">
+        <button
+          type="button"
+          className="o-btn o-btn-secondary o-sm"
+          disabled={retrying}
+          onClick={retry}
+        >
+          {retrying ? (
+            <OpticSpinner size="xs" />
+          ) : (
+            <ArrowClockwiseIcon aria-hidden />
+          )}
+          Try again
+        </button>
+      </div>
+    </div>
   );
 }
 
-export function aiDate(value: string | null) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleString();
+export function AiLoading({ label = "Loading" }: { label?: string }) {
+  return <SkeletonRows label={label} rows={3} />;
 }
 
-export function aiRate(count: number, eligible: number) {
-  return eligible ? `${Math.round((count / eligible) * 100)}%` : "—";
-}
-
-export function aiMoney(value: number) {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: value > 0 && value < 1 ? 4 : 2,
-  }).format(value);
-}
-
-export function AiRunStatus({ run }: { run: AiRun }) {
-  const pending = run.status === "running" || run.status === "queued";
+export { aiDate, aiDay } from "./dates";
+export function ScheduledCheckCost({
+  estimate,
+  startWeekly,
+}: {
+  estimate: AiCostEstimate;
+  startWeekly?: boolean;
+}) {
   return (
-    <div
-      className="space-y-2 rounded-lg border bg-card px-4 py-3 border-border"
-      aria-live="polite"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        <span className="flex items-center gap-2 font-medium">
-          {pending && <Loader2 className="size-4 animate-spin" />}
-          {run.trigger === "manual"
-            ? "One-off run"
-            : run.trigger === "baseline"
-              ? "First scheduled run"
-              : "Scheduled run"}
-          <Badge variant="secondary">{run.status}</Badge>
-        </span>
-        <span className="text-xs text-muted-foreground">
-          {aiDate(run.createdAt)}
-        </span>
-      </div>
-      <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
-        <span>
-          {run.completed} of {run.expected} answers collected
-        </span>
-        {run.pending > 0 && <span>{run.pending} pending</span>}
-        {run.failed > 0 && (
-          <span className="text-destructive">{run.failed} failed</span>
-        )}
-      </div>
-      {pending && (
-        <Progress value={run.completed + run.failed} max={run.expected || 1} />
+    <div className="av-review-box space-y-1">
+      <p>
+        Each scheduled check collects <strong>{estimate.observations}</strong>{" "}
+        {estimate.observations === 1 ? "answer" : "answers"} for up to{" "}
+        <strong>{aiMoney(estimate.costUsd)}</strong>.
+      </p>
+      <p>
+        The monthly estimate of{" "}
+        <strong>{aiMoney(estimate.monthlyCostUsd)}</strong> assumes{" "}
+        {estimate.checksPerMonth} {estimate.scheduleInterval}{" "}
+        {estimate.checksPerMonth === 1 ? "check" : "checks"}.
+      </p>
+      {startWeekly && estimate.baselineCostUsd != null && (
+        <p>
+          Starting weekly tracking also runs a first check now for{" "}
+          <strong>{aiMoney(estimate.baselineCostUsd)}</strong>
+          {isHostedClientAuthMode() &&
+            `, usually ready in ${aiCheckDuration(estimate.observations)}`}
+          .
+        </p>
       )}
     </div>
-  );
-}
-
-/** The paid-plan gate's way out on AI pages: tracking needs only credits. */
-export function PromptTrackingWithoutUpgradeButton({
-  projectId,
-}: {
-  projectId: string;
-}) {
-  return (
-    <Button
-      size="lg"
-      variant="outline"
-      nativeButton={false}
-      render={<Link to="/p/$projectId/ai-visibility" params={{ projectId }} />}
-    >
-      Use Prompt Tracking without upgrading
-    </Button>
   );
 }

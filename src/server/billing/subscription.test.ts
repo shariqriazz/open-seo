@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- the org billing seam's tests: credit gates, holds, and their settlement */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AUTUMN_PAID_PLAN_FEATURE_ID,
@@ -66,9 +67,12 @@ import {
   customerHasPaidPlan,
   getOrCreateOrganizationCustomer,
   checkUsageCreditsDepleted,
+  holdTaskCredits,
+  releaseTaskCredits,
   reserveUsageCredits,
   settleUsageCredits,
 } from "./subscription";
+import { toolCreditBudget } from "./toolCreditBudget";
 
 const customer = {
   organizationId: "org_123",
@@ -80,10 +84,28 @@ describe("subscription billing", () => {
   beforeEach(() => {
     kvGetMock.mockResolvedValue(null);
     kvPutMock.mockResolvedValue(undefined);
+    getOrCreateMock.mockResolvedValue({ id: "org_123" });
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("creates a new org's billing customer before gating its first call", async () => {
+    let created = false;
+    getOrCreateMock.mockImplementation(async () => {
+      created = true;
+      return { id: "org_123" };
+    });
+    checkMock.mockImplementation(async () => {
+      if (!created) throw new Error("customer_not_found");
+      return { allowed: true, balance: { remaining: 500 } };
+    });
+
+    await expect(checkUsageCreditsDepleted(customer)).resolves.toMatchObject({
+      depleted: false,
+      monthlyRemaining: 500,
+    });
   });
 
   it("recovers from a degraded negative read when retryDenied is set", async () => {
@@ -101,6 +123,13 @@ describe("subscription billing", () => {
       customerId: "org_123",
       featureId: AUTUMN_PAID_PLAN_FEATURE_ID,
     });
+  });
+
+  it("treats an org with no Autumn customer as not on a paid plan", async () => {
+    const notFound = { body: '{"code":"customer_not_found"}' };
+    checkMock.mockRejectedValueOnce(Object.assign(new Error(), notFound));
+
+    await expect(customerHasPaidPlan("org_123")).resolves.toBe(false);
   });
 
   it("retries a missing monthly balance once", async () => {
@@ -127,12 +156,13 @@ describe("subscription billing", () => {
     await expect(result).resolves.toEqual({
       depleted: false,
       monthlyRemaining: 250,
+      topupRemaining: 0,
       budgetReached: false,
     });
     expect(monthlyChecks).toBe(2);
   });
 
-  it("fails closed when the retry still has no monthly balance", async () => {
+  it("fails closed when the retries still have no monthly balance", async () => {
     vi.useFakeTimers();
     checkMock.mockResolvedValue({ balance: null });
 
@@ -143,7 +173,6 @@ describe("subscription billing", () => {
     await vi.runAllTimersAsync();
 
     await assertion;
-    expect(checkMock).toHaveBeenCalledTimes(3);
   });
 
   it("looks up the billing customer by organization id", async () => {
@@ -200,9 +229,58 @@ describe("subscription billing", () => {
   );
 });
 
+describe("holdTaskCredits", () => {
+  it("lets tasks admitted on one balance reading run only while the balance covers their holds", async () => {
+    // Autumn takes a hold atomically, so each one sees the holds before it.
+    let monthly = 30;
+    checkMock.mockImplementation(async ({ requiredBalance = 0 }) => {
+      const allowed = monthly >= requiredBalance;
+      if (allowed) monthly -= requiredBalance;
+      return { allowed, balance: { remaining: monthly } };
+    });
+    finalizeMock.mockResolvedValue({ success: true });
+    const reading = { monthlyRemaining: 30, topupRemaining: 0 };
+
+    const first = await holdTaskCredits(customer, reading);
+    const second = await holdTaskCredits(customer, reading);
+
+    expect(first).toMatchObject({ estimatedCredits: 25 });
+    expect(second).toBeNull();
+
+    await releaseTaskCredits(customer, first!);
+    expect(finalizeMock).toHaveBeenCalledWith(
+      expect.objectContaining({ lockId: first!.lockId, action: "release" }),
+      AUTUMN_TRACK_RETRY_OPTIONS,
+    );
+    // A balance smaller than a hold still admits one task.
+    monthly = 5;
+    await expect(
+      holdTaskCredits(customer, { monthlyRemaining: 5, topupRemaining: 0 }),
+    ).resolves.toMatchObject({ estimatedCredits: 5 });
+  });
+});
+
+const reserve = (callCredits: number[]) =>
+  reserveUsageCredits({
+    customer,
+    customerId: customer.organizationId,
+    callCredits,
+  });
+
 describe("reserveUsageCredits", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("shares an agent turn’s limit across batches before contacting billing", async () => {
+    checkMock.mockResolvedValue({ allowed: true, balance: { remaining: 200 } });
+    await toolCreditBudget.run({ remaining: 100 }, async () => {
+      await reserve([50, 40]);
+      await expect(reserve([11])).rejects.toMatchObject({
+        code: "SUBREQUEST_LIMIT",
+      });
+    });
+    expect(checkMock).toHaveBeenCalledTimes(1);
   });
 
   it("holds the whole estimate on topup when monthly is short", async () => {
@@ -319,7 +397,11 @@ describe("reserveUsageCredits", () => {
         callCredits: [100],
         creditFeature: "backlinks",
       }),
-    ).rejects.toMatchObject({ code: "INSUFFICIENT_CREDITS" });
+    ).rejects.toMatchObject({
+      code: "INSUFFICIENT_CREDITS",
+      message:
+        "This request needs about 100 credits and this account has 40 left. Free accounts come with a one-time $0.50 of credits (500 credits), which don't refill.",
+    });
 
     expect(vi.mocked(captureServerEvent).mock.calls[0][0]).toMatchObject({
       event: "usage:credits_gate_refused",
@@ -333,7 +415,42 @@ describe("reserveUsageCredits", () => {
     expect(sendCreditsExhaustedEvent).toHaveBeenCalledWith(customer);
   });
 
-  it("retries a fail-open read once with the same lock, then fails closed", async () => {
+  it("tells a paid account its credits refill, and that a call can't span its two balances", async () => {
+    // Together the balances cover the call, but each hold is on one of them.
+    checkMock.mockImplementation(async ({ featureId }) =>
+      featureId === AUTUMN_SEO_DATA_BALANCE_FEATURE_ID
+        ? {
+            allowed: false,
+            balance: { remaining: 1500, nextResetAt: 1_790_000_000_000 },
+          }
+        : { allowed: false, balance: { remaining: 1500 } },
+    );
+
+    await expect(
+      reserveUsageCredits({
+        customer,
+        customerId: "org_123",
+        callCredits: [2000],
+      }),
+    ).rejects.toMatchObject({
+      message:
+        "This request needs about 2,000 credits and this account has 1,500 monthly and 1,500 top-up credits left, and each lookup has to fit in one of them. This account's plan refills its credits each month.",
+    });
+  });
+
+  it("quotes no balance when Autumn returns no monthly balance", async () => {
+    checkMock.mockResolvedValue({ allowed: false, balance: null });
+
+    await expect(
+      reserveUsageCredits({
+        customer,
+        customerId: "org_123",
+        callCredits: [100],
+      }),
+    ).rejects.toMatchObject({ message: "INSUFFICIENT_CREDITS" });
+  });
+
+  it("retries a fail-open read with the same lock, then fails closed", async () => {
     vi.useFakeTimers();
     checkMock.mockResolvedValue({ allowed: true, balance: null });
 
@@ -348,16 +465,37 @@ describe("reserveUsageCredits", () => {
     await vi.runAllTimersAsync();
 
     await assertion;
-    expect(checkMock).toHaveBeenCalledTimes(2);
-    const [first, second] = checkMock.mock.calls.map(
-      ([arg]) => arg.lock?.lockId,
-    );
-    expect(first).toBe(second);
-    // 429-only retry: an SDK-level 5xx replay of the same lock would throw
-    // lock_already_exists from the first attempt, outside the catch above.
+    const lockIds = checkMock.mock.calls.map(([arg]) => arg.lock?.lockId);
+    expect(lockIds.length).toBeGreaterThan(1);
+    expect(lockIds[0]).toEqual(expect.any(String));
+    expect(lockIds).toEqual(lockIds.map(() => lockIds[0]));
+    // 429-only SDK retry: untilAutumnAnswers owns the 5xx retry.
     for (const [, options] of checkMock.mock.calls) {
       expect(options).toBe(AUTUMN_TRACK_RETRY_OPTIONS);
     }
+  });
+
+  it("waits out an Autumn outage until the hold lands", async () => {
+    vi.useFakeTimers();
+    // A failed check takes a moment, as a real 503 does.
+    checkMock.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return { allowed: true, balance: null };
+    });
+
+    const result = reserveUsageCredits({
+      customer,
+      customerId: "org_123",
+      callCredits: [100],
+    });
+    // Autumn recovers just before the retry window ends.
+    await vi.advanceTimersByTimeAsync(85_000);
+    checkMock.mockResolvedValue({ allowed: true, balance: { remaining: 900 } });
+    await vi.runAllTimersAsync();
+
+    await expect(result).resolves.toMatchObject({
+      holds: [{ featureId: AUTUMN_SEO_DATA_BALANCE_FEATURE_ID }],
+    });
   });
 
   it("treats lock_already_exists on the retry as the first hold having landed", async () => {
@@ -422,8 +560,11 @@ describe("settleUsageCredits", () => {
     const lockGone = Object.assign(new Error("Status 400"), {
       body: '{"message":"Lock not found for ID: dfs_org_123_lock","code":"invalid_request"}',
     });
+    // The SDK's response to a request that never reached Autumn.
     finalizeMock
-      .mockRejectedValueOnce(new Error("socket hang up"))
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Status 555"), { statusCode: 555 }),
+      )
       .mockRejectedValueOnce(lockGone);
 
     const result = settleUsageCredits({
@@ -443,7 +584,9 @@ describe("settleUsageCredits", () => {
   it("logs and resolves when finalize keeps failing", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    finalizeMock.mockRejectedValue(new Error("Status 503"));
+    finalizeMock.mockRejectedValue(
+      Object.assign(new Error("Status 503"), { statusCode: 503 }),
+    );
 
     const result = settleUsageCredits({
       customer,
@@ -454,7 +597,6 @@ describe("settleUsageCredits", () => {
     await vi.runAllTimersAsync();
 
     await expect(result).resolves.toBeUndefined();
-    expect(finalizeMock).toHaveBeenCalledTimes(2);
     expect(console.error).toHaveBeenCalledWith(
       "[autumn] finalize failed",
       expect.objectContaining({ lockId: hold.lockId, held: 100, actual: 64 }),

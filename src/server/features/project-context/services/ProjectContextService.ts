@@ -1,4 +1,4 @@
-import { runBatch } from "@/db/runBatch";
+import { runBatch, type BatchStatement } from "@/db/runBatch";
 import { ProjectContextRepository } from "@/server/features/project-context/repositories/ProjectContextRepository";
 import { resolveContextUpdates } from "@/server/features/project-context/services/contextUpdateOps";
 import { ReportTemplateRepository } from "@/server/features/reports/repositories/ReportTemplateRepository";
@@ -11,13 +11,15 @@ import {
   type ProjectContextSectionKey,
   type ProjectContextUpdate,
 } from "@/types/schemas/projectContext";
-// Project memory: the qualitative context SAM, MCP clients and the settings UI
+// Project memory: the qualitative context MCP clients and the settings UI
 // share. Reading, writing and rendering it all go through here; the per-op
 // caps and normalization live in contextUpdateOps.
 const RESEARCH_LOG_RETENTION_DAYS = 90;
 const RESEARCH_LOG_LIMIT = 20;
 
 type ProjectContext = {
+  /** The name AI visibility looks for. Null uses the project name. */
+  brandName: string | null;
   sections: {
     key: ProjectContextSectionKey;
     content: string;
@@ -67,14 +69,21 @@ type ProjectContext = {
 export async function getProjectContext(
   projectId: string,
 ): Promise<ProjectContext> {
-  const [sectionRows, competitors, keyPages, researchLog, reportTemplates] =
-    await Promise.all([
-      ProjectContextRepository.listSections(projectId),
-      ProjectContextRepository.listCompetitors(projectId),
-      ProjectContextRepository.listKeyPages(projectId),
-      ProjectContextRepository.listResearchLog(projectId, RESEARCH_LOG_LIMIT),
-      ReportTemplateRepository.listTemplates(projectId),
-    ]);
+  const [
+    brandName,
+    sectionRows,
+    competitors,
+    keyPages,
+    researchLog,
+    reportTemplates,
+  ] = await Promise.all([
+    ProjectContextRepository.getBrandName(projectId),
+    ProjectContextRepository.listSections(projectId),
+    ProjectContextRepository.listCompetitors(projectId),
+    ProjectContextRepository.listKeyPages(projectId),
+    ProjectContextRepository.listResearchLog(projectId, RESEARCH_LOG_LIMIT),
+    ReportTemplateRepository.listTemplates(projectId),
+  ]);
 
   const stored = new Map(sectionRows.map((row) => [row.key, row]));
   // Typed sections keep their declared order, which is also the order the
@@ -94,6 +103,7 @@ export async function getProjectContext(
   });
 
   return {
+    brandName,
     sections,
     missingSections: PROJECT_CONTEXT_SECTION_KEYS.filter(
       (key) => !stored.has(key),
@@ -156,8 +166,12 @@ export async function applyContextUpdates(
   // One atomic batch (D1 batch / PG transaction): a mid-batch failure rolls
   // everything back, which is what lets callers retry a whole batch safely.
   await runBatch((tx) =>
-    resolved.flatMap((op): Promise<unknown>[] => {
+    resolved.flatMap<BatchStatement>((op) => {
       switch (op.kind) {
+        case "setBrandName":
+          return [
+            ProjectContextRepository.setBrandName(tx, projectId, op.brandName),
+          ];
         case "upsertSection":
           return [
             ProjectContextRepository.upsertSection(tx, {
@@ -237,8 +251,7 @@ function pushSection(lines: string[], heading: string, body: string[]) {
 }
 
 /**
- * The one markdown digest of a project's memory, rendered for the MCP tool's
- * `text` payload and for SAM's read-only context block. Typed sections are
+ * The markdown digest returned by the project context tools. Typed sections are
  * always listed — an empty one shows up as missing, which is the signal agents
  * use to offer setup.
  *
@@ -247,6 +260,8 @@ function pushSection(lines: string[], heading: string, body: string[]) {
  */
 export function renderProjectContextMarkdown(context: ProjectContext): string {
   const lines = ["# Project context", ""];
+
+  if (context.brandName) pushSection(lines, "Brand name", [context.brandName]);
 
   for (const key of PROJECT_CONTEXT_SECTION_KEYS) {
     const section = context.sections.find((entry) => entry.key === key);
@@ -331,6 +346,7 @@ export function renderProjectContextMarkdown(context: ProjectContext): string {
 }
 
 export const ProjectContextService = {
+  saveGoal: ProjectContextRepository.saveGoal,
   getProjectContext,
   applyContextUpdates,
   renderProjectContextMarkdown,

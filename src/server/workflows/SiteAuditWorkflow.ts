@@ -4,14 +4,17 @@
  * Each step is durable - if a step fails, it retries without redoing
  * completed steps.
  */
+import { AuditStatus } from "@/shared/audit-status";
 import {
   WorkflowEntrypoint,
   type WorkflowEvent,
   type WorkflowStep,
 } from "cloudflare:workers";
 import { withPgClient } from "@/db";
+import { yieldingStep } from "@/server/workflows/yieldingStep";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { AuditRepository } from "@/server/features/audit/repositories/AuditRepository";
+import { notifyAuditChanges } from "@/server/features/notifications/auditNotifications";
 import {
   CrawlerCredentialService,
   type SealedCrawlerAccess,
@@ -58,7 +61,7 @@ export class SiteAuditWorkflow extends WorkflowEntrypoint<Env, AuditParams> {
     // Scope a per-request Postgres client for this workflow invocation (no-op in
     // D1 mode). The socket is reclaimed when the invocation ends, so there is
     // nothing to tear down here.
-    return withPgClient(() => this.runScoped(event, step));
+    return withPgClient(() => this.runScoped(event, yieldingStep(step)));
   }
 
   private async runScoped(
@@ -119,6 +122,13 @@ export class SiteAuditWorkflow extends WorkflowEntrypoint<Env, AuditParams> {
         renderUsage,
         renderHold: renderHoldFor(event),
       });
+      // The report is already final. Retry delivery independently and never
+      // turn a notification failure into an audit failure.
+      await pgStep(step, "notify-audit-changes", DB_STEP, () =>
+        notifyAuditChanges(projectId, auditId),
+      ).catch((error) =>
+        console.error("Audit notification failed", auditId, error),
+      );
     } catch (error) {
       console.error(`Audit ${auditId} failed: ${describeError(error)}`, error);
       // Deploy-time resets are expected churn, not actionable errors.
@@ -136,7 +146,7 @@ export class SiteAuditWorkflow extends WorkflowEntrypoint<Env, AuditParams> {
         );
         // A completed audit (e.g. cleanup failed after finalize) stays
         // completed, so it gets no failure telemetry either.
-        if (runningAudit?.status !== "running") return;
+        if (runningAudit?.status !== AuditStatus.Running) return;
         await AuditRepository.failAudit(auditId, event.instanceId, {
           ...errorInfo,
           failedPhase: runningAudit?.currentPhase ?? null,
@@ -166,7 +176,7 @@ export class SiteAuditWorkflow extends WorkflowEntrypoint<Env, AuditParams> {
           organizationId: billingCustomer.organizationId,
           properties: {
             project_id: projectId,
-            status: "failed",
+            status: AuditStatus.Failed,
             error_code: errorInfo.errorCode,
             failed_phase: runningAudit?.currentPhase,
             pages_crawled: runningAudit?.pagesCrawled,

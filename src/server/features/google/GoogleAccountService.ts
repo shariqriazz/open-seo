@@ -2,6 +2,7 @@ import { DashboardCacheService } from "@/server/features/dashboard/services/Dash
 import { GA4_OAUTH_PROVIDER_ID } from "@/shared/ga4";
 import { GSC_OAUTH_PROVIDER_ID } from "@/shared/gsc";
 import { GoogleAccountRepository } from "./GoogleAccountRepository";
+// oxlint-disable-next-line import/no-cycle -- existing cycle; untangle separately
 import { getGoogleAccessToken, revokeGoogleToken } from "./googleOAuth";
 
 type AccountInput = {
@@ -74,15 +75,30 @@ async function purgeUnusedGrants(updatedBefore: Date, deadline = Infinity) {
   for (const grant of grants) {
     if (Date.now() >= deadline) break;
     const token = await tokenForRevocation(grant);
-    if (!(await GoogleAccountRepository.deleteUnusedGrant(grant.id))) continue;
+    if (!(await GoogleAccountRepository.deleteUnusedGrant(grant))) continue;
     purged += 1;
     await revokeIfLastGrant(grant.accountId, token);
   }
   return purged;
 }
 
+/**
+ * A member leaving an organization takes their Google grant with them: the
+ * organization's Search Console and GA4 mappings read their account, not the
+ * organization's, so they stop, along with the data cached from them.
+ */
+async function disconnectMember(userId: string, organizationId: string) {
+  const gscProjectIds = await GoogleAccountRepository.removeMemberConnections(
+    userId,
+    organizationId,
+  );
+  for (const projectId of gscProjectIds)
+    await DashboardCacheService.deleteGscCache(projectId);
+}
+
 export const GoogleAccountService = {
   getRemovalImpact,
   remove,
+  disconnectMember,
   purgeUnusedGrants,
 };

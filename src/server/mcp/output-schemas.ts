@@ -5,12 +5,7 @@ import { mcpMetaOutputSchema } from "@/shared/mcp-contracts";
 // z.object (the GA4 tools). The SDK accepts both; this normalization exists so
 // TS overload resolution stays simple and instrumentation receives a real
 // ZodType to validate with.
-export function objectSchema(schema: z.ZodType | z.ZodRawShape): z.ZodType;
-export function objectSchema(
-  schema: z.ZodType | z.ZodRawShape | undefined,
-): z.ZodType | undefined;
-export function objectSchema(schema: z.ZodType | z.ZodRawShape | undefined) {
-  if (!schema) return undefined;
+export function objectSchema(schema: z.ZodType | z.ZodRawShape) {
   return schema instanceof z.ZodType ? schema : z.object(schema);
 }
 
@@ -21,17 +16,6 @@ export function objectSchema(schema: z.ZodType | z.ZodRawShape | undefined) {
 // as a -32602 output validation error. A loose object schema accepts any object
 // shape, so it validates both plain rows and typed instances.
 export const looseObjectOutputSchema = z.object({}).passthrough();
-
-export const backlinksProfileOutputSchema = z
-  .object({
-    rows: z.array(looseObjectOutputSchema),
-    totalCount: z.number().nullable(),
-    hasMore: z.boolean(),
-    page: z.number(),
-    pageSize: z.number(),
-    fetchedAt: z.string().optional(),
-  })
-  .passthrough();
 
 export const optionalMetaOutputSchema = {
   meta: mcpMetaOutputSchema.optional(),

@@ -4,10 +4,12 @@ import {
   helpLinkClassName,
   SecretHelpPage,
 } from "@/client/features/help/SecretHelpPage";
+import { pageHead } from "@/client/lib/pageHead";
 
 const OPENROUTER_KEYS_URL = "https://openrouter.ai/settings/keys";
 
 export const Route = createFileRoute("/_app/help/openrouter-api-key")({
+  head: () => pageHead("OpenRouter API key"),
   component: OpenrouterApiKeyHelpPage,
 });
 
@@ -45,12 +47,12 @@ function OpenrouterApiKeyHelpPage() {
       title="Set up your OpenRouter API key"
       intro={
         <>
-          OpenSEO needs the <code>OPENROUTER_API_KEY</code> secret before AI
-          features like SAM, the in-app SEO agent, can run. It is optional —
-          everything else in OpenSEO works without it.
+          Set <code>OPENROUTER_API_KEY</code> to let OpenSEO research your
+          website and suggest prompts for AI visibility. Other features work
+          without it.
         </>
       }
-      everyAppIntro="SAM, prompt suggestions and website research run on OpenRouter. On Every App the gateway holds the key once, for every app."
+      everyAppIntro="Prompt suggestions and website research run on OpenRouter. On Every App the gateway holds the key once, for every app."
       secretName="OPENROUTER_API_KEY"
       steps={
         <>

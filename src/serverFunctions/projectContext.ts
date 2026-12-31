@@ -1,7 +1,9 @@
+import { z } from "zod";
 import { createServerFn } from "@tanstack/react-start";
 import { ProjectContextService } from "@/server/features/project-context/services/ProjectContextService";
 import { requireProjectContext } from "@/serverFunctions/middleware";
 import {
+  PROSE_MAX_CHARS,
   getProjectContextSchema,
   updateProjectContextSchema,
 } from "@/types/schemas/projectContext";
@@ -13,13 +15,21 @@ export const getProjectContext = createServerFn({ method: "POST" })
     ProjectContextService.getProjectContext(context.projectId),
   );
 
+export const saveProjectGoal = createServerFn({ method: "POST" })
+  .middleware(requireProjectContext)
+  .validator(
+    getProjectContextSchema.extend({
+      goal: z.string().trim().min(1).max(PROSE_MAX_CHARS),
+    }),
+  )
+  .handler(({ data, context }) =>
+    ProjectContextService.saveGoal(context.projectId, data.goal),
+  );
+
 export const updateProjectContext = createServerFn({ method: "POST" })
   .middleware(requireProjectContext)
   .validator(updateProjectContextSchema)
   .handler(async ({ data, context }) =>
-    // Everything reaching this entry point is a person editing their own
-    // project's memory; SAM and MCP writes go through the same service with
-    // their own author.
     ProjectContextService.applyContextUpdates(
       context.projectId,
       data.updates,

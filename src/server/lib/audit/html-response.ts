@@ -1,6 +1,10 @@
 import type { Response as BrowserResponse } from "@cloudflare/workers-types";
 
-export const MAX_HTML_BYTES = 1024 * 1024;
+/**
+ * The most HTML the audit reads from one page. Some themes inline over 1 MB
+ * of CSS in the head, so a 1 MiB cap cut off the whole body.
+ */
+export const MAX_HTML_BYTES = 2 * 1024 * 1024;
 
 export async function readTextUpTo(
   response: Response | BrowserResponse,
@@ -53,8 +57,10 @@ export async function readBodyCapped(
   response: Response,
   maxBytes: number,
 ): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
+  // The Workers types leave a body's chunks as `any`; they are bytes.
+  const body = response.body as ReadableStream<Uint8Array> | null;
+  if (!body) return "";
+  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {

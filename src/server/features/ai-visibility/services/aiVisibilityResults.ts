@@ -1,8 +1,9 @@
-import { groupByProp, sort } from "remeda";
+import { chunk, groupByProp, sort, sumBy, unique } from "remeda";
 import {
   aiAnswerCoverage,
   summarizeAiBrands,
 } from "@/shared/ai-visibility-results";
+import { aiRunIsQueued } from "@/shared/ai-visibility";
 import type {
   AiAnswer,
   AiObservationRow,
@@ -22,8 +23,12 @@ import {
   type RunRow,
 } from "../repositories/AiVisibilityRepository";
 import type { ObservationWithPrompt } from "../repositories/AiVisibilityRepository";
-import { markdownToText } from "../providers/dataforseoEvidence";
-import { AiVisibilityError, publicAiAnswerError } from "./aiVisibilityErrors";
+import { markdownToText } from "../providers/aiEvidence";
+import {
+  AiVisibilityError,
+  publicAiAnswerError,
+  aiRunFailureNotice,
+} from "./aiVisibilityErrors";
 import {
   aiBrandNames,
   aiMentionSpans,
@@ -32,29 +37,47 @@ import {
 
 export function aiRunView(
   run: RunRow,
-  observations: Pick<ObservationRow, "status">[],
+  outcomes: (Pick<ObservationRow, "status" | "error"> & { count?: number })[],
 ): AiRun {
-  const completed = observations.filter((o) => o.status === "completed").length;
-  const failed = observations.filter((o) => o.status === "failed").length;
+  const total = (status?: ObservationRow["status"]) =>
+    sumBy(
+      outcomes.filter((o) => !status || o.status === status),
+      (o) => o.count ?? 1,
+    );
+  const expected = total();
+  const completed = total("completed");
+  const failed = total("failed");
   return {
     id: run.id,
+    failureNotice: aiRunFailureNotice(
+      run.status,
+      expected,
+      outcomes.flatMap((o) =>
+        o.status === "failed"
+          ? Array.from({ length: o.count ?? 1 }, () => o.error)
+          : [],
+      ),
+    ),
     status: run.status,
     trigger: run.trigger,
-    expected: observations.length,
+    expected,
     completed,
     failed,
-    pending: observations.length - completed - failed,
+    pending: expected - completed - failed,
     createdAt: run.createdAt,
     completedAt: run.completedAt,
-    // Manual and baseline runs collect live answers, which arrive within seconds.
-    pollAfterSeconds: run.trigger === "scheduled" ? 20 : 5,
+    // Live answers arrive within seconds.
+    pollAfterSeconds: aiRunIsQueued(run.trigger, expected) ? 20 : 5,
   };
 }
 
+type ObservationSummary = Awaited<
+  ReturnType<typeof repo.getObservationSummaries>
+>["observations"][number];
 type Evidence = Awaited<ReturnType<typeof repo.getEvidence>>;
 
 function rowsFor(
-  observations: ObservationWithPrompt[],
+  observations: (ObservationWithPrompt | ObservationSummary)[],
   evidence: Evidence,
 ): AiObservationRow[] {
   const sources = groupByProp(evidence.sources, "observationId");
@@ -66,19 +89,22 @@ function rowsFor(
     prompt: o.prompt,
     topic: o.topic,
     branded: o.branded,
+    excludeFromMetrics: o.excludeFromMetrics,
     engine: o.engine,
     status: o.status,
     answerStatus:
       o.status !== "completed"
         ? null
-        : o.answerMarkdown
+        : ("hasAnswer" in o ? o.hasAnswer : o.answerMarkdown)
           ? "answered"
           : "no_answer",
     collectedAt: o.collectedAt,
     error: publicAiAnswerError(o.error),
-    citationCount: sources[o.id]?.length ?? 0,
+    citationCount:
+      "citationCount" in o ? o.citationCount : (sources[o.id]?.length ?? 0),
     brands: (matches[o.id] ?? []).map((m) => ({
-      name: m.name,
+      // Runs collected before the aiBrands fallback stored "" for unnamed competitors.
+      name: m.name || m.domain,
       domain: m.domain,
       own: m.own,
       mentioned: m.mentioned,
@@ -90,6 +116,7 @@ function rowsFor(
 
 async function loadAiResultSet(
   rawInput: Omit<AiResultsInput, "cursor" | "limit">,
+  includeExcluded: boolean,
 ) {
   const input = {
     ...rawInput,
@@ -103,35 +130,40 @@ async function loadAiResultSet(
       "PROMPT_REQUIRED",
       "Provide promptId when requesting answer history.",
     );
-  const runs = await repo.listRuns(
-    input.projectId,
-    input.includeHistory ? 50 : 20,
-  );
-  let run = input.runId
+  const runs = input.includeHistory
+    ? await repo.listRuns(input.projectId, 50)
+    : [];
+  const run = input.runId
     ? await repo.getRun(input.projectId, input.runId)
-    : await repo.getLatestScheduledRun(input.projectId);
+    : input.includeHistory
+      ? (runs[0] ?? null)
+      : await repo.getLatestScheduledRun(input.projectId, {
+          measuredOnly: !includeExcluded,
+        });
   if (input.runId && !run)
     throw new AiVisibilityError(
       "RUN_NOT_FOUND",
       "This run is not available in the selected project.",
     );
-  if (input.includeHistory && !input.runId) run = runs[0] ?? null;
   const runIds =
     input.includeHistory && !input.runId
       ? runs.map((r) => r.id)
       : run
         ? [run.id]
         : [];
-  const observations = await repo.getObservations(runIds, input.promptId);
+  const { observations, matches } = await repo.getObservationSummaries(
+    runIds,
+    input.promptId,
+  );
   const scoped = observations.filter(
     (o) =>
+      (includeExcluded || !o.excludeFromMetrics) &&
       (!input.topic || o.topic === input.topic) &&
       (!input.engines || input.engines.includes(o.engine)) &&
       (input.branded === "all" ||
         (input.branded === "branded" ? o.branded : !o.branded)),
   );
-  const evidence = await repo.getEvidence(scoped.map((o) => o.id));
-  const rows = rowsFor(scoped, evidence);
+  const rows = rowsFor(scoped, { matches, sources: [] });
   // A gap: a competitor appears where your brand is neither named nor cited.
   const filtered = input.competitorGap
     ? rows.filter((row) => {
@@ -154,7 +186,9 @@ async function loadAiResultSet(
       : null,
     rows: filtered,
     totalCount: filtered.length,
-    summaries: summarizeAiBrands(filtered),
+    summaries: summarizeAiBrands(
+      filtered.filter((row) => !row.excludeFromMetrics),
+    ),
     coverage: aiAnswerCoverage(rows),
     appliedFilters: {
       topic: input.topic,
@@ -164,7 +198,12 @@ async function loadAiResultSet(
     },
     truncated: input.includeHistory && runs.length === 50,
   };
-  return { result, runs, run, observations: scoped, evidence };
+  return {
+    result,
+    runs,
+    run,
+    runIds,
+  };
 }
 
 function resultPage(
@@ -183,7 +222,7 @@ function resultPage(
 }
 
 export async function loadAiResults(input: AiResultsInput): Promise<AiResults> {
-  const { result } = await loadAiResultSet(input);
+  const { result } = await loadAiResultSet(input, !!input.promptId);
   return resultPage(result, input);
 }
 
@@ -192,7 +231,7 @@ export async function loadAiResults(input: AiResultsInput): Promise<AiResults> {
  * metadata. The MCP results contract remains paged.
  */
 export async function loadAiPageResults(input: AiPageResultsInput) {
-  const { result, runs } = await loadAiResultSet(input);
+  const { result, runs } = await loadAiResultSet(input, true);
   return {
     ...result,
     rows: result.rows.slice(0, input.limit),
@@ -225,29 +264,36 @@ export async function loadAiAnswer(
   );
 }
 
-/** Every answer of one run in full, from a single result-set read. */
+/**
+ * Every answer of one run in full, some at a time: a large run's answers and
+ * citations together don't fit in a Worker's memory.
+ */
 export async function loadAiFullAnswers(input: AiResultsInput) {
-  const { result, run, observations, evidence } = await loadAiResultSet(input);
-  const sources = groupByProp(evidence.sources, "observationId");
-  const matches = groupByProp(evidence.matches, "observationId");
-  // Rows carry the competitor-gap filter; observations do not.
-  const rowIds = new Set(result.rows.map((row) => row.id));
-  const answers = run
-    ? observations
-        .filter((observation) => rowIds.has(observation.id))
-        .map((observation) =>
-          answerView(
-            observation,
-            run,
-            {
-              sources: sources[observation.id] ?? [],
-              matches: matches[observation.id] ?? [],
-            },
-            true,
-          ),
-        )
-    : [];
-  return { result, answers };
+  const { result, run } = await loadAiResultSet(input, true);
+  async function* answers() {
+    if (!run) return;
+    for (const rows of chunk(result.rows, 80)) {
+      const ids = rows.map((row) => row.id);
+      const [observations, evidence] = await Promise.all([
+        repo.getObservationsById(ids),
+        repo.getEvidence(ids),
+      ]);
+      const sources = groupByProp(evidence.sources, "observationId");
+      const matches = groupByProp(evidence.matches, "observationId");
+      yield observations.map((observation) =>
+        answerView(
+          observation,
+          run,
+          {
+            sources: sources[observation.id] ?? [],
+            matches: matches[observation.id] ?? [],
+          },
+          true,
+        ),
+      );
+    }
+  }
+  return { result, answers: answers() };
 }
 
 function answerView(
@@ -260,8 +306,25 @@ function answerView(
   const markdown = observation.answerMarkdown;
   const answerText = markdown ? markdownToText(markdown) : null;
   const limit = full ? Infinity : ANSWER_LIMIT;
+  // Positions are worked out from the text returned here. The stored one came
+  // from the text as it was read when the answer was collected.
+  const mentions = answerText
+    ? row.brands
+        .filter((b) => b.mentioned)
+        .map((b) => ({
+          domain: b.domain,
+          spans: aiMentionSpans(answerText, aiBrandNames(b)),
+        }))
+    : [];
+  const starts = new Map(mentions.map((m) => [m.domain, m.spans[0]?.start]));
   return {
-    observation: row,
+    observation: {
+      ...row,
+      brands: row.brands.map((b) => ({
+        ...b,
+        firstMention: starts.get(b.domain) ?? b.firstMention,
+      })),
+    },
     answerText: answerText?.slice(0, limit) ?? null,
     answerMarkdown: markdown?.slice(0, limit) ?? null,
     sources: evidence.sources.map(({ url, domain, title, position }) => ({
@@ -270,17 +333,10 @@ function answerView(
       title,
       position,
     })),
-    // Highlights are worked out for the open answer, not stored.
-    mentions: answerText
-      ? row.brands
-          .filter((b) => b.mentioned)
-          .map((b) => ({
-            domain: b.domain,
-            spans: aiMentionSpans(answerText, aiBrandNames(b)).filter(
-              (span) => span.end <= limit,
-            ),
-          }))
-      : [],
+    mentions: mentions.map(({ domain, spans }) => ({
+      domain,
+      spans: spans.filter((span) => span.end <= limit),
+    })),
     requestedLocationCode: run.locationCode,
     requestedLanguageCode: run.languageCode,
     truncated: (markdown?.length ?? 0) > limit,
@@ -289,18 +345,18 @@ function answerView(
 
 export async function loadAiSources(input: AiSourcesInput): Promise<AiSources> {
   // Pagination belongs to the source aggregation, never the underlying answers.
-  const { result: first, evidence } = await loadAiResultSet(input);
+  const { result: first, runIds } = await loadAiResultSet(input, false);
+  const sources = await repo.getRunSources(runIds, input.promptId ?? undefined);
+  // A large run cites tens of thousands of pages, so only the page of results
+  // returned below gets its prompts and engines counted.
   const groups = new Map<
     string,
-    {
-      row: AiSourceRow;
-      answers: Set<string>;
-      prompts: Set<string>;
-      engines: Map<AiSourceRow["engines"][number]["engine"], Set<string>>;
+    Pick<AiSourceRow, "key" | "url" | "domain" | "title" | "ownership"> & {
+      answers: (typeof first.rows)[number][];
     }
   >();
   const observed = new Map(first.rows.map((r) => [r.id, r]));
-  for (const source of evidence.sources) {
+  for (const source of sources) {
     const answer = observed.get(source.observationId);
     if (answer?.answerStatus !== "answered") continue;
     const own = answer.brands.find((b) => b.own);
@@ -314,53 +370,49 @@ export async function loadAiSources(input: AiSourcesInput): Promise<AiSources> {
           : "other";
     if (input.ownership !== "all" && input.ownership !== ownership) continue;
     const key = input.groupBy === "domain" ? source.domain : source.url;
-    const group = groups.get(key) ?? {
-      row: {
+    const group = groups.get(key);
+    if (group) {
+      // Citations arrive answer by answer, so a repeat is always the last one.
+      if (group.answers.at(-1) !== answer) group.answers.push(answer);
+    } else
+      groups.set(key, {
         key,
         url: input.groupBy === "url" ? source.url : null,
         domain: source.domain,
         title: input.groupBy === "url" ? source.title : null,
         ownership,
-        answerCount: 0,
-        promptCount: 0,
-        promptIds: [],
-        engines: [],
-        observationIds: [],
-        truncated: false,
-      },
-      answers: new Set<string>(),
-      prompts: new Set<string>(),
-      engines: new Map<AiSourceRow["engines"][number]["engine"], Set<string>>(),
-    };
-    group.answers.add(answer.id);
-    group.prompts.add(answer.promptId);
-    const engineAnswers = group.engines.get(answer.engine) ?? new Set<string>();
-    engineAnswers.add(answer.id);
-    group.engines.set(answer.engine, engineAnswers);
-    groups.set(key, group);
+        answers: [answer],
+      });
   }
-  const rows = sort(
-    [...groups.values()].map((g) => ({
-      ...g.row,
-      answerCount: g.answers.size,
-      promptCount: g.prompts.size,
-      promptIds: [...g.prompts],
-      engines: [...g.engines].map(([engine, answers]) => ({
-        engine,
-        answerCount: answers.size,
-      })),
-      observationIds: [...g.answers].slice(0, 20),
-      truncated: g.answers.size > 20,
-    })),
-    (a, b) => b.answerCount - a.answerCount || a.key.localeCompare(b.key),
+  const sorted = sort(
+    [...groups.values()],
+    (a, b) => b.answers.length - a.answers.length || a.key.localeCompare(b.key),
   );
   const offset = Number(input.cursor ?? 0);
   return {
     runId: first.runId,
-    rows: rows.slice(offset, offset + input.limit),
-    totalCount: rows.length,
+    rows: sorted
+      .slice(offset, offset + input.limit)
+      .map(({ answers, ...group }) => {
+        const promptIds = unique(answers.map((a) => a.promptId));
+        return {
+          ...group,
+          answerCount: answers.length,
+          promptCount: promptIds.length,
+          promptIds,
+          engines: unique(answers.map((a) => a.engine)).map((engine) => ({
+            engine,
+            answerCount: answers.filter((a) => a.engine === engine).length,
+          })),
+          observationIds: answers.slice(0, 20).map((a) => a.id),
+          truncated: answers.length > 20,
+        };
+      }),
+    totalCount: sorted.length,
     nextCursor:
-      offset + input.limit < rows.length ? String(offset + input.limit) : null,
+      offset + input.limit < sorted.length
+        ? String(offset + input.limit)
+        : null,
     coverage: first.coverage,
     appliedFilters: { ...first.appliedFilters, ownership: input.ownership },
     groupBy: input.groupBy,

@@ -10,18 +10,22 @@ export type PrivacyChoices = {
   analytics: boolean;
   /** Partner referral attribution (Dub's referral cookie). */
   referrals: boolean;
-  /** Meta ad measurement: the Meta Pixel on openseo.so and the app's signup
-   *  and subscription events to Meta's Conversions API. */
+  /** Meta ad measurement: the Meta Pixel and its events on openseo.so, and the
+   *  app's signup, setup, checkout and subscription events to Meta's Conversions
+   *  API. */
   advertising: boolean;
 };
 
-/** Choices as saved in the cookie. A cookie saved before Meta had its own
- *  choice has no `advertising`, so the region default applies to it. */
+/** Choices as saved in the cookie. A cookie with no current Meta choice has
+ *  no `advertising`, so the region default applies to it. */
 type SavedPrivacyChoices = Omit<PrivacyChoices, "advertising"> & {
   advertising?: boolean;
 };
 
 const PRIVACY_COOKIE = "openseo_privacy";
+// A separate yes/no preference keeps the shared cookie readable by older app
+// deployments. Neither preference contains a visit, source or identifier.
+const CONVERSION_CHOICE = "openseo_conversion_choice";
 const PRIVACY_COOKIE_MAX_AGE_SECONDS = 180 * 24 * 60 * 60;
 
 // For visitors from these countries nothing optional runs until they opt in.
@@ -58,25 +62,49 @@ export function defaultPrivacyChoices(optIn: boolean): PrivacyChoices {
   return { analytics: !optIn, referrals: !optIn, advertising: !optIn };
 }
 
+function cookieValue(cookieHeader: string | null | undefined, name: string) {
+  return cookieHeader
+    ?.split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(name + "="))
+    ?.slice(name.length + 1);
+}
+
 /** Saved choices from a Cookie header or `document.cookie`, or null when the
  *  visitor hasn't chosen yet (or the cookie is unreadable). */
 export function readPrivacyCookie(
   cookieHeader: string | null | undefined,
 ): SavedPrivacyChoices | null {
-  const raw = cookieHeader
-    ?.split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${PRIVACY_COOKIE}=`))
-    ?.slice(PRIVACY_COOKIE.length + 1);
-  // Format: "a1.d0.m1" — analytics, Dub referrals, Meta advertising. Cookies
-  // saved before the Meta choice existed stop after the "d" flag.
-  const match = /^a([01])\.d([01])(?:\.m([01]))?$/.exec(raw ?? "");
+  const raw = cookieValue(cookieHeader, PRIVACY_COOKIE);
+  // Format: "a1.d0.m2" — analytics, Dub referrals, Meta advertising. Cookies
+  // saved before the Meta choice existed stop after the "d" flag. "m2" is a
+  // yes to Meta measuring sign-ups, setup steps and subscriptions; "m1" was a
+  // yes when the choice only named sign-ups and subscriptions, so it no longer
+  // counts and the visitor is asked again. "m0" is a no under either wording.
+  const match = /^a([01])\.d([01])(?:\.m([012]))?$/.exec(raw ?? "");
   if (!match) return null;
   return {
     analytics: match[1] === "1",
     referrals: match[2] === "1",
-    advertising: match[3] ? match[3] === "1" : undefined,
+    advertising: match[3] === "2" ? true : match[3] === "0" ? false : undefined,
   };
+}
+
+// Prior analytics or advertising consent never counts as a conversion opt-in.
+export function allowsConversions(
+  cookie: string | null | undefined,
+  optIn: boolean | null,
+  gpc: boolean,
+) {
+  if (gpc) return false;
+  const choice = cookieValue(cookie, CONVERSION_CHOICE);
+  if (choice !== undefined) return choice === "1";
+  const saved = readPrivacyCookie(cookie);
+  return (
+    optIn === false &&
+    saved?.analytics !== false &&
+    saved?.advertising !== false
+  );
 }
 
 /** Choices that apply right now: the saved ones, with the region default for
@@ -134,10 +162,20 @@ function writeCookie(name: string, value: string, maxAgeSeconds: number) {
 
 const flag = (value: boolean) => (value ? "1" : "0");
 
-export function savePrivacyChoices(choices: PrivacyChoices) {
+export function savePrivacyChoices(
+  choices: PrivacyChoices,
+  conversions?: boolean,
+) {
+  if (conversions !== undefined) {
+    writeCookie(
+      CONVERSION_CHOICE,
+      flag(conversions),
+      PRIVACY_COOKIE_MAX_AGE_SECONDS,
+    );
+  }
   writeCookie(
     PRIVACY_COOKIE,
-    `a${flag(choices.analytics)}.d${flag(choices.referrals)}.m${flag(choices.advertising)}`,
+    `a${flag(choices.analytics)}.d${flag(choices.referrals)}.m${choices.advertising ? "2" : "0"}`,
     PRIVACY_COOKIE_MAX_AGE_SECONDS,
   );
   // Withdrawing referral permission removes Dub's cookies so a later signup

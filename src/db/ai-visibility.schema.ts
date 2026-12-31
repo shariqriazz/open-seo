@@ -27,6 +27,9 @@ export const aiTrackers = sqliteTable(
     googleAiOverview: integer("google_ai_overview", { mode: "boolean" })
       .notNull()
       .default(false),
+    googleAiMode: integer("google_ai_mode", { mode: "boolean" })
+      .notNull()
+      .default(false),
     locationCode: integer("location_code").notNull().default(2840),
     languageCode: text("language_code").notNull().default("en"),
     scheduleInterval: text("schedule_interval", {
@@ -55,6 +58,9 @@ export const aiPrompts = sqliteTable(
       .references(() => aiTrackers.id, { onDelete: "cascade" }),
     topic: text("topic").notNull(),
     text: text("text").notNull(),
+    excludeFromMetrics: integer("exclude_from_metrics", { mode: "boolean" })
+      .notNull()
+      .default(false),
     paused: integer("paused", { mode: "boolean" }).notNull().default(false),
     archived: integer("archived", { mode: "boolean" }).notNull().default(false),
     createdAt: text("created_at").notNull(),
@@ -108,9 +114,19 @@ export const aiObservations = sqliteTable(
       .notNull()
       .references(() => aiPrompts.id, { onDelete: "cascade" }),
     engine: text("engine", {
-      enum: ["chatgpt", "gemini", "google_ai_overview", "claude", "perplexity"],
+      enum: [
+        "chatgpt",
+        "gemini",
+        "google_ai_overview",
+        "google_ai_mode",
+        "claude",
+        "perplexity",
+      ],
     }).notNull(),
-    // Whether the prompt names the project's own brand when the run started.
+    // Snapshot both settings when the run starts so previous scores stay stable.
+    excludeFromMetrics: integer("exclude_from_metrics", { mode: "boolean" })
+      .notNull()
+      .default(false),
     branded: integer("branded", { mode: "boolean" }).notNull(),
     status: text("status", { enum: ["pending", "completed", "failed"] })
       .notNull()

@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getCached, setCached, buildCacheKey } from "@/server/lib/r2-cache";
 import { promptExplorerInputSchema } from "@/types/schemas/ai-search";
 import type { LlmResponseResult } from "@/server/lib/dataforseoLlmSchemas";
-import { explorePrompt, extractCitations } from "./promptExplorer";
+import { AppError } from "@/server/lib/errors";
+import {
+  explorePrompt,
+  extractCitations,
+  startPromptExploration,
+} from "./promptExplorer";
 
 vi.mock("cloudflare:workers", () => ({ waitUntil: vi.fn() }));
 
@@ -112,6 +117,41 @@ describe("explorePrompt web-search retry", () => {
     userEmail: "a@b.c",
   };
 
+  it("delivers the second model while the first is pending and buys each answer once", async () => {
+    let fail!: (reason: Error) => void;
+    const slow = new Promise<never>((_, reject) => {
+      fail = reject;
+    });
+    llmResponse
+      .mockImplementationOnce(() => slow)
+      .mockResolvedValueOnce(modelResponse(true));
+    const { answers } = await startPromptExploration(
+      { ...input, models: ["chat_gpt", "claude", "claude"] },
+      billing,
+    );
+    expect(answers).toHaveLength(2);
+    await expect(answers[1]).resolves.toMatchObject({
+      model: "claude",
+      status: "success",
+      text: "answer",
+    });
+    fail(new Error("timeout"));
+    await expect(answers[0]).resolves.toMatchObject({
+      model: "chat_gpt",
+      status: "error",
+      errorCode: "UPSTREAM_ERROR",
+    });
+    expect(llmResponse).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves account errors in both streamed and complete responses", async () => {
+    const error = new AppError("INSUFFICIENT_CREDITS");
+    llmResponse.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    const { answers } = await startPromptExploration(input, billing);
+    await expect(answers[0]).rejects.toBe(error);
+    await expect(explorePrompt(input, billing)).rejects.toBe(error);
+  });
+
   it("retries once when search was requested but the model answered from memory", async () => {
     llmResponse
       .mockResolvedValueOnce(modelResponse(false))
@@ -136,9 +176,10 @@ describe("explorePrompt web-search retry", () => {
   });
 
   it("keeps the first answer when the retry fails", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     llmResponse
       .mockResolvedValueOnce(modelResponse(false))
-      .mockRejectedValueOnce(new Error("upstream timeout"));
+      .mockRejectedValueOnce(new Error("upstream timeout: private prompt"));
 
     const result = await explorePrompt(input, billing);
 
@@ -147,6 +188,9 @@ describe("explorePrompt web-search retry", () => {
       webSearch: false,
       text: "answer",
     });
+    expect(log.mock.calls).toEqual([
+      ["ai-search.prompt-response.chat_gpt.retry failed"],
+    ]);
   });
 });
 
@@ -173,7 +217,7 @@ describe("Prompt Explorer countries", () => {
     );
   });
 
-  it("runs supported models and identifies skipped models without spending on them", async () => {
+  it("skips a model that doesn't list the country without spending on it, and runs Gemini without one", async () => {
     const result = await explorePrompt(
       promptExplorerInputSchema.parse(input),
       billing,
@@ -181,10 +225,16 @@ describe("Prompt Explorer countries", () => {
     expect(result.results).toMatchObject([
       { model: "chat_gpt", status: "success", webSearchCountryCode: "BG" },
       { model: "claude", status: "error", errorCode: "UNSUPPORTED_COUNTRY" },
-      { model: "gemini", status: "error", errorCode: "UNSUPPORTED_COUNTRY" },
+      { model: "gemini", status: "success", webSearchCountryCode: null },
       { model: "perplexity", status: "success", webSearchCountryCode: "BG" },
     ]);
-    expect(llmResponse).toHaveBeenCalledTimes(2);
+    expect(llmResponse).toHaveBeenCalledTimes(3);
+    expect(llmResponse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelSlug: "gemini",
+        webSearchCountryCode: undefined,
+      }),
+    );
   });
 
   it.each([false, true])(
@@ -215,6 +265,7 @@ describe("Prompt Explorer countries", () => {
     vi.mocked(setCached).mockImplementation(async (key, value) => {
       cache.set(key, value);
     });
+    // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
     const run = (cc: string | undefined) =>
       explorePrompt(
         promptExplorerInputSchema.parse({

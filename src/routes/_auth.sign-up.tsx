@@ -1,16 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PageLoading } from "@/client/components/Spinner";
 import { useAppForm } from "@/client/components/form/useAppForm";
-import { Button } from "@/client/components/ui/button";
+import { Btn } from "@/client/components/optic";
 import {
   AuthPageCard,
   AuthMethodChooser,
   TermsAgreementNotice,
-  authInputClassName,
-  authSubmitClassName,
-  authRedirectSearchSchema,
+  signUpPlanSearchSchema,
   useAuthPageState,
 } from "@/client/features/auth/AuthPage";
 import {
@@ -20,23 +18,19 @@ import {
 } from "@/client/features/auth/TurnstileWidget";
 import { passwordSchema } from "@/client/features/auth/passwordSchema";
 import { signUpStatusQueryOptions } from "@/client/features/auth/signUpStatus";
-import { useGoogleAuth } from "@/client/features/auth/useGoogleAuth";
+import { useSocialAuth } from "@/client/features/auth/useSocialAuth";
 import { getFormError } from "@/client/lib/forms";
 import { captureClientEvent } from "@/client/lib/posthog";
 import { authClient } from "@/lib/auth-client";
 import {
+  getExistingAccountRedirect,
   getSignInSearch,
   getVerifyEmailSearch,
   toAuthCallbackURL,
 } from "@/lib/auth-redirect";
 import { z } from "zod";
-
-const UTM_PARAMS = [
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_content",
-] as const;
+import { pageHead } from "@/client/lib/pageHead";
+import { signupSourceSchema } from "@/shared/signup-source";
 
 const signUpSchema = z
   .object({
@@ -50,17 +44,15 @@ const signUpSchema = z
   });
 
 export const Route = createFileRoute("/_auth/sign-up")({
-  validateSearch: authRedirectSearchSchema.extend({
+  head: () => pageHead("Sign up"),
+  validateSearch: signUpPlanSearchSchema.extend({
+    ...signupSourceSchema.shape,
     // A site checked with the marketing site's free tool; onboarding
     // prefills it, and the website step validates it on save.
     domain: z.string().optional().catch(undefined),
-    // An ad's campaign tags, which the marketing site's landing pages carry
-    // onto the sign-up link. Passed on through the post-signup redirect so the
-    // server can save the campaign on the new account.
-    utm_source: z.string().optional().catch(undefined),
-    utm_medium: z.string().optional().catch(undefined),
-    utm_campaign: z.string().optional().catch(undefined),
-    utm_content: z.string().optional().catch(undefined),
+    // The method a visitor already picked on the marketing site's ad landing
+    // page, so they don't have to pick it again here.
+    method: z.enum(["google", "email"]).optional().catch(undefined),
   }),
   component: SignUpPage,
 });
@@ -68,23 +60,52 @@ export const Route = createFileRoute("/_auth/sign-up")({
 function SignUpPage() {
   const search = Route.useSearch();
   const navigate = useNavigate();
-  const { redirectTo, isHostedMode, isBetterAuthMode } = useAuthPageState(
-    search.redirect,
+  const { redirectTo, isHostedMode, isBetterAuthMode, chatGptEnabled } =
+    useAuthPageState(search.redirect);
+  // Google or ChatGPT signing in to an account that already exists goes here;
+  // a new account goes to postSignupRedirect.
+  const existingAccountRedirect = getExistingAccountRedirect(
+    redirectTo,
+    search.plan,
   );
   const onboardingSearch = new URLSearchParams();
   if (search.domain) onboardingSearch.set("domain", search.domain);
-  for (const name of UTM_PARAMS) {
-    const value = search[name];
-    if (value) onboardingSearch.set(name, value);
-  }
+  // Keep attribution out of checkout redirects and email verification links.
+  const signupSource = signupSourceSchema.parse(search);
   const postSignupRedirect =
     redirectTo !== "/"
       ? redirectTo
       : onboardingSearch.size > 0
         ? `/onboarding?${onboardingSearch.toString()}`
         : "/onboarding";
-  const [showEmailForm, setShowEmailForm] = useState(false);
-  const google = useGoogleAuth({ redirectTo, postSignupRedirect });
+  const [showEmailForm, setShowEmailForm] = useState(search.method === "email");
+  const google = useSocialAuth("google", {
+    signupSource,
+    redirectTo: existingAccountRedirect,
+    postSignupRedirect,
+  });
+  const chatGpt = useSocialAuth("chatgpt", {
+    signupSource,
+    redirectTo: existingAccountRedirect,
+    postSignupRedirect,
+  });
+
+  // Sent from a "Continue with Google" button: go straight to Google. `method`
+  // leaves the URL first, so Back from Google's page shows the buttons here
+  // instead of opening Google again.
+  const startedGoogle = useRef(false);
+  useEffect(() => {
+    if (search.method !== "google" || !isHostedMode || startedGoogle.current) {
+      return;
+    }
+    startedGoogle.current = true;
+    void navigate({
+      to: "/sign-up",
+      search: { ...search, method: undefined },
+      replace: true,
+    });
+    void google.start();
+  }, [google, isHostedMode, navigate, search]);
   // The standalone Docker edition: no Google, no email verification, and the
   // server accepts a sign-up only for the first account or an invited address
   // (src/server/standalone/sign-up.ts).
@@ -132,6 +153,8 @@ function SignUpPage() {
           );
         }
         const result = await authClient.signUp.email({
+          ...(isHostedMode &&
+            Object.keys(signupSource).length > 0 && { signupSource }),
           name: email.split("@")[0] || "OpenSEO User",
           email,
           password: value.password,
@@ -205,11 +228,11 @@ function SignUpPage() {
         title="Registration is closed"
         helperText="Ask an administrator for an invitation."
         footer={
-          <p className="text-sm">
+          <p>
             <Link
               to="/sign-in"
               search={getSignInSearch(redirectTo)}
-              className="text-muted-foreground hover:text-foreground transition-colors"
+              className="o-auth-link o-auth-link-quiet"
             >
               Back to sign in
             </Link>
@@ -229,17 +252,19 @@ function SignUpPage() {
           ? "This installation has no accounts yet. The first one becomes the administrator."
           : invited
             ? "Use the email address that received the invitation."
-            : undefined
+            : isHostedMode
+              ? "Keyword research, rank tracking, site audits and AI visibility, all in one tool."
+              : undefined
       }
       footer={
         standalone ? (
           firstAccount ? null : (
-            <p className="text-sm text-foreground/50">
+            <p>
               Already have an account?{" "}
               <Link
                 to="/sign-in"
                 search={getSignInSearch(redirectTo)}
-                className="text-foreground underline underline-offset-2 hover:text-foreground/80 transition-colors"
+                className="o-auth-link"
               >
                 Sign in
               </Link>
@@ -249,7 +274,7 @@ function SignUpPage() {
           showEmailForm ? (
             <button
               type="button"
-              className="text-sm text-foreground underline underline-offset-2 hover:text-foreground/80 transition-colors"
+              className="o-auth-link"
               onClick={() => {
                 setShowEmailForm(false);
                 google.clearError();
@@ -258,18 +283,16 @@ function SignUpPage() {
               Back to signup
             </button>
           ) : (
-            <div className="space-y-4">
-              <p className="text-sm text-foreground/50">
-                Already have an account?{" "}
-                <Link
-                  to="/sign-in"
-                  search={getSignInSearch(redirectTo)}
-                  className="text-foreground underline underline-offset-2 hover:text-foreground/80 transition-colors"
-                >
-                  Sign in
-                </Link>
-              </p>
-            </div>
+            <p>
+              Already have an account?{" "}
+              <Link
+                to="/sign-in"
+                search={{ ...getSignInSearch(redirectTo), ...signupSource }}
+                className="o-auth-link"
+              >
+                Sign in
+              </Link>
+            </p>
           )
         ) : null
       }
@@ -279,20 +302,19 @@ function SignUpPage() {
           <AuthMethodChooser
             googleLabel="Continue with Google"
             disabled={!isHostedMode}
-            isBusy={google.isStarting}
-            onContinueWithGoogle={() => {
-              void google.start();
-            }}
+            google={google}
+            chatGpt={chatGptEnabled ? chatGpt : undefined}
             onContinueWithEmail={() => {
               setShowEmailForm(true);
               google.clearError();
+              chatGpt.clearError();
             }}
           />
           {isHostedMode ? (
             <TermsAgreementNotice action="By continuing" />
           ) : null}
-          {google.error ? (
-            <p className="text-sm text-destructive">{google.error}</p>
+          {(google.error ?? chatGpt.error) ? (
+            <p className="o-auth-error">{google.error ?? chatGpt.error}</p>
           ) : null}
         </>
       ) : (
@@ -303,7 +325,6 @@ function SignUpPage() {
                 <field.TextField
                   label="Email address"
                   hideLabel
-                  className={authInputClassName}
                   type="email"
                   placeholder="Email address..."
                   autoComplete="email"
@@ -316,7 +337,6 @@ function SignUpPage() {
                 <field.TextField
                   label="Password"
                   hideLabel
-                  className={authInputClassName}
                   type="password"
                   placeholder="Password..."
                   autoComplete="new-password"
@@ -329,7 +349,6 @@ function SignUpPage() {
                 <field.TextField
                   label="Confirm password"
                   hideLabel
-                  className={authInputClassName}
                   type="password"
                   placeholder="Confirm password..."
                   autoComplete="new-password"
@@ -356,17 +375,17 @@ function SignUpPage() {
                 return (
                   <>
                     {errorMessage ? (
-                      <p className="text-sm text-destructive">{errorMessage}</p>
+                      <p className="o-auth-error">{errorMessage}</p>
                     ) : null}
-                    <Button
+                    <Btn
                       type="submit"
-                      variant="secondary"
-                      className={authSubmitClassName}
+                      size="lg"
+                      className="w-full"
                       pending={isSubmitting}
                       disabled={isTurnstileEnabled && !captcha.hasToken}
                     >
                       {isSubmitting ? "Creating account..." : "Create account"}
-                    </Button>
+                    </Btn>
                     {isHostedMode ? (
                       <TermsAgreementNotice action="By creating an account" />
                     ) : null}

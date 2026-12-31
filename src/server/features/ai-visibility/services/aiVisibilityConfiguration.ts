@@ -2,6 +2,9 @@ import { sort } from "remeda";
 import type { AiTrackerPatch } from "@/types/schemas/ai-visibility";
 import {
   AI_DEFAULT_TOPIC,
+  AI_PROMPT_LIMIT,
+  aiPromptLimit,
+  ownBrandName,
   type AiBrand,
   type AiEngine,
 } from "@/shared/ai-visibility";
@@ -14,7 +17,6 @@ import type {
 } from "../repositories/AiVisibilityRepository";
 import { AiVisibilityError } from "./aiVisibilityErrors";
 
-const PROMPT_LIMIT = 100;
 const TOPIC_LIMIT = 30;
 
 export function trackerEngines(tracker: TrackerRow): AiEngine[] {
@@ -22,6 +24,7 @@ export function trackerEngines(tracker: TrackerRow): AiEngine[] {
     ...(tracker.chatgpt ? (["chatgpt"] as const) : []),
     ...(tracker.gemini ? (["gemini"] as const) : []),
     ...(tracker.googleAiOverview ? (["google_ai_overview"] as const) : []),
+    ...(tracker.googleAiMode ? (["google_ai_mode"] as const) : []),
     ...(tracker.claude ? (["claude"] as const) : []),
     ...(tracker.perplexity ? (["perplexity"] as const) : []),
   ];
@@ -32,6 +35,7 @@ function engineColumns(engines: AiEngine[]) {
     chatgpt: engines.includes("chatgpt"),
     gemini: engines.includes("gemini"),
     googleAiOverview: engines.includes("google_ai_overview"),
+    googleAiMode: engines.includes("google_ai_mode"),
     claude: engines.includes("claude"),
     perplexity: engines.includes("perplexity"),
   };
@@ -67,17 +71,21 @@ export function aiScope(config: ConfigurationRows, promptIds?: string[]) {
 
 /** The project's own brand, then its competitors, from shared project context. */
 export function aiBrands(
-  project: { name: string; domain: string | null },
+  project: { name: string; brandName: string | null; domain: string | null },
   competitors: { name: string | null; domain: string }[],
 ): AiBrand[] {
   if (!project.domain) return [];
   const brands = new Map<string, AiBrand>([
-    [project.domain, { name: project.name, domain: project.domain, own: true }],
+    [
+      project.domain,
+      { name: ownBrandName(project), domain: project.domain, own: true },
+    ],
   ]);
   for (const c of competitors)
     if (!brands.has(c.domain))
       brands.set(c.domain, {
-        name: c.name ?? c.domain,
+        // The settings form saves a blank name as "" so it can clear a stored one.
+        name: c.name || c.domain,
         domain: c.domain,
         own: false,
       });
@@ -132,10 +140,13 @@ export function projectAiConfiguration(input: {
   applyMarket(rows, patch, !previous, trackerEngines(rows.tracker));
   const counts = applyPrompts(rows, patch, now);
   const unarchived = rows.prompts.filter((p) => !p.archived);
-  if (unarchived.length > PROMPT_LIMIT)
+  const limit = aiPromptLimit(trackerEngines(rows.tracker));
+  if (unarchived.length > limit)
     throw new AiVisibilityError(
       "PROMPT_LIMIT",
-      "Tracking supports up to 100 unarchived prompts per project. Archive unused prompts first.",
+      limit < AI_PROMPT_LIMIT
+        ? `This project would have ${unarchived.length} unarchived prompts. With Claude or Perplexity on, tracking supports up to ${limit}. Turn both off to track up to ${AI_PROMPT_LIMIT}, or archive unused prompts first.`
+        : `This project would have ${unarchived.length} unarchived prompts. Tracking supports up to ${limit}. Archive unused prompts first.`,
     );
   if (new Set(unarchived.map((p) => p.topic)).size > TOPIC_LIMIT)
     throw new AiVisibilityError(
@@ -178,8 +189,10 @@ function applyPrompts(
     const text = prompt.text.trim();
     const topic = prompt.topic?.trim() || existing?.topic || AI_DEFAULT_TOPIC;
     const paused = prompt.paused ?? existing?.paused ?? false;
+    const excludeFromMetrics =
+      prompt.excludeFromMetrics ?? existing?.excludeFromMetrics ?? false;
     if (existing && existing.text === text) {
-      Object.assign(existing, { topic, paused });
+      Object.assign(existing, { topic, paused, excludeFromMetrics });
       updated++;
       continue;
     }
@@ -198,7 +211,12 @@ function applyPrompts(
     }
     const archived = rows.prompts.find((p) => p.archived && p.text === text);
     if (archived) {
-      Object.assign(archived, { archived: false, topic, paused });
+      Object.assign(archived, {
+        archived: false,
+        topic,
+        paused,
+        excludeFromMetrics,
+      });
       touched.add(archived.id);
     } else {
       const id = crypto.randomUUID();
@@ -209,6 +227,7 @@ function applyPrompts(
         topic,
         text,
         paused,
+        excludeFromMetrics,
         archived: false,
         createdAt: now,
       });

@@ -1,63 +1,119 @@
 import type { ReactNode } from "react";
+import { type Icon as PhosphorIcon } from "@phosphor-icons/react";
 import { GoogleGlyph } from "@/client/features/gsc/GoogleGlyph";
-import { Button } from "@/client/components/ui/button";
+import { Btn } from "@/client/components/optic";
 
 export function GoogleProjectEmptyState({
   name,
+  pitch,
+  start,
   hasGrant,
   disabled,
   canManage,
-  prominent,
   onChoose,
   onLink,
   children,
 }: {
   name: string;
+  /** Sells the connection with the standard empty state, as on the dashboard. */
+  pitch?: { icon: PhosphorIcon; title: string };
+  /** Under a centred title that already says to connect: just the button. */
+  start?: boolean;
   hasGrant: boolean;
   disabled: boolean;
   canManage: boolean;
-  prominent?: boolean;
   onChoose: () => void;
   onLink: () => void;
   children?: ReactNode;
 }) {
+  const description = hasGrant
+    ? `Choose a ${name} property to finish connecting this project.`
+    : `Connect ${name} to see this project’s data.`;
+  const label = disabled
+    ? "Opening Google…"
+    : canManage
+      ? hasGrant
+        ? "Choose property"
+        : "Connect"
+      : "Manage Google accounts";
+  const canAct = canManage || hasGrant;
+  const onClick = hasGrant ? onChoose : onLink;
+  const showGlyph = !disabled && !hasGrant;
+  // On the dashboard the connection is one offer among several cards, so it
+  // stays secondary; the page's one primary action is the next setup step.
+  const variant = pitch ? "secondary" : "primary";
+  const primaryButton = canAct ? (
+    <Btn
+      variant={variant}
+      size={start ? undefined : "sm"}
+      onClick={onClick}
+      pending={disabled}
+      icon={
+        showGlyph ? (
+          variant === "primary" ? (
+            // The white chip keeps the brand colours readable on the
+            // primary button.
+            <span className="o-ws-glyph-chip">
+              <GoogleGlyph />
+            </span>
+          ) : (
+            <GoogleGlyph />
+          )
+        ) : null
+      }
+    >
+      {label}
+    </Btn>
+  ) : null;
+
+  if (start)
+    return (
+      <>
+        <p className="o-ws-gcard-desc">
+          {hasGrant
+            ? description
+            : `Read-only. Brings this project’s ${name} data into OpenSEO.`}
+        </p>
+        <div className="o-ws-gcard-actions">
+          {children}
+          {primaryButton}
+        </div>
+      </>
+    );
+
+  if (pitch) {
+    const Icon = pitch.icon;
+    return (
+      <div className="o-msg o-ws-gcard-pitch">
+        <span className="o-ic">
+          <Icon aria-hidden />
+        </span>
+        <h3>{pitch.title}</h3>
+        <p>{description}</p>
+        <div className="o-actions">
+          {children}
+          {primaryButton}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-1 flex-col gap-4">
-      <p className="text-sm text-muted-foreground">
-        {hasGrant
-          ? `Choose a ${name} property to finish connecting this project.`
-          : `Connect ${name} to see this project’s data.`}
-      </p>
-      {/* Actions sit bottom-right, with Dismiss (children) just left of the
-          connect action. */}
-      <div className="mt-auto flex flex-wrap items-center justify-end gap-1">
+    <>
+      <p className="o-ws-gcard-desc">{description}</p>
+      <div className="o-ws-gcard-actions">
         {children}
-        {canManage || hasGrant ? (
-          <Button
-            variant={prominent ? "default" : "outline"}
-            size={prominent ? "lg" : "sm"}
-            onClick={hasGrant ? onChoose : onLink}
+        {canAct ? (
+          <Btn
+            size="sm"
+            onClick={onClick}
             pending={disabled}
+            icon={showGlyph ? <GoogleGlyph className="o-ws-glyph" /> : null}
           >
-            {disabled || hasGrant ? null : prominent ? (
-              // The white chip keeps the brand colours readable on a primary
-              // button.
-              <span className="flex size-6 items-center justify-center rounded-full bg-white">
-                <GoogleGlyph className="size-4" />
-              </span>
-            ) : (
-              <GoogleGlyph className="size-[18px]" />
-            )}
-            {disabled
-              ? "Opening Google…"
-              : canManage
-                ? hasGrant
-                  ? "Choose property"
-                  : "Connect"
-                : "Manage Google accounts"}
-          </Button>
+            {label}
+          </Btn>
         ) : null}
       </div>
-    </div>
+    </>
   );
 }

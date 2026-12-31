@@ -1,3 +1,4 @@
+import { reportPreview } from "./reportPreview";
 import { renderToStaticMarkup } from "react-dom/server";
 import { formatRelativeTime } from "@/client/lib/relative-time";
 import { ReportRepository } from "@/server/features/reports/repositories/ReportRepository";
@@ -8,6 +9,7 @@ import {
 import { REPORT_IFRAME_SANDBOX } from "@/shared/report-sandbox";
 import { sharePath } from "@/shared/report-share";
 import { domainField } from "@/types/schemas/domain";
+import type { ReportBranding } from "@/types/schemas/reportBranding";
 
 // The public face of a shared report, `/s/<token>`: a slim bar and the
 // document in the same sandboxed frame the in-app viewer uses. Rendered to a
@@ -20,25 +22,6 @@ import { domainField } from "@/types/schemas/domain";
 // from the row is escaped by React, not by hand.
 
 const MARKETING_URL = "https://openseo.so/?utm_source=shared_report";
-
-const MAX_DESCRIPTION_CHARS = 200;
-
-/**
- * The link preview's description: the summary's first non-empty line, capped.
- * The summary is markdown, and no attempt is made to render it — a stray `##`
- * in a preview is a smaller problem than a stripper that eats a leading minus
- * sign off a number.
- */
-function shareDescription(summary: string): string {
-  const line = summary
-    .split("\n")
-    .map((raw) => raw.trim())
-    .find((raw) => raw.length > 0);
-  if (!line) return "";
-  return line.length > MAX_DESCRIPTION_CHARS
-    ? `${line.slice(0, MAX_DESCRIPTION_CHARS - 1).trimEnd()}…`
-    : line;
-}
 
 // The app's own light and dark palettes (app.css), so the bar matches the
 // product without loading its stylesheet. Dark follows the OS: an anonymous
@@ -95,10 +78,12 @@ function TryButton() {
 
 function Document({
   title,
+  brand,
   head,
   children,
 }: {
   title: string;
+  brand?: ReportBranding | null;
   head?: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -111,9 +96,12 @@ function Document({
           content="width=device-width, initial-scale=1, viewport-fit=cover"
         />
         <meta name="robots" content="noindex, nofollow" />
-        <title>{`${title} · OpenSEO`}</title>
+        <title>{`${title} - ${brand?.name ?? "OpenSEO"}`}</title>
         {head}
-        <link rel="icon" href="/favicon.ico" />
+        <link
+          rel="icon"
+          href={brand?.logo ?? (brand?.whiteLabel ? "data:," : "/favicon.ico")}
+        />
         <style dangerouslySetInnerHTML={{ __html: STYLES }} />
       </head>
       <body>{children}</body>
@@ -160,11 +148,13 @@ const missing = () =>
 /**
  * The public page. Reads the same row the raw endpoint reads and puts the frame
  * pointing at `/s/<token>/raw` straight into the HTML, so the browser requests
- * the document as soon as it has parsed the head.
+ * the document as soon as it has parsed the head. `nonce` is the one the
+ * response's Content-Security-Policy names (server.ts), for the Share script.
  */
 export async function renderSharePage(
   token: string,
   request: Request,
+  nonce: string,
 ): Promise<Response> {
   if (!(await sharesEnabled())) return missing();
   if (!SHARE_TOKEN_PATTERN.test(token)) return missing();
@@ -178,7 +168,10 @@ export async function renderSharePage(
     );
   }
 
-  const description = shareDescription(report.summary);
+  const description = reportPreview(report.summary);
+  const brand = report.branding;
+  const name = brand?.name ?? "OpenSEO";
+  const alt = `${report.title} - ${name}`;
   const canonical = `${new URL(request.url).origin}${sharePath(token)}`;
   const domain = domainField.safeParse(report.projectDomain);
   // These parameters only version the URL; the image route reads its content
@@ -187,15 +180,18 @@ export async function renderSharePage(
     v: report.updatedAt,
     domain: domain.success ? domain.data : "",
   });
+  if (report.brandingUpdatedAt)
+    imageVersion.set("brand", report.brandingUpdatedAt);
   const imageUrl = `${canonical}/og.png?${imageVersion}`;
 
   return htmlResponse(
     <Document
       title={report.title}
+      brand={brand}
       head={
         <>
           <meta property="og:type" content="article" />
-          <meta property="og:site_name" content="OpenSEO" />
+          <meta property="og:site_name" content={name} />
           <meta property="og:title" content={report.title} />
           <meta name="twitter:title" content={report.title} />
           {description ? (
@@ -208,21 +204,19 @@ export async function renderSharePage(
           <meta property="og:image" content={imageUrl} />
           <meta property="og:image:width" content="1200" />
           <meta property="og:image:height" content="630" />
-          <meta property="og:image:alt" content={`${report.title} · OpenSEO`} />
+          <meta property="og:image:alt" content={alt} />
           <meta name="twitter:image" content={imageUrl} />
-          <meta
-            name="twitter:image:alt"
-            content={`${report.title} · OpenSEO`}
-          />
+          <meta name="twitter:image:alt" content={alt} />
           <meta name="twitter:card" content="summary_large_image" />
         </>
       }
     >
-      <header>
+      <header style={brand ? { borderBottomColor: brand.accent } : undefined}>
         <div className="title">
           <h1>{report.title}</h1>
           <p className="meta">
-            Made with OpenSEO · Updated {formatRelativeTime(report.updatedAt)}
+            {brand?.name ?? "Made with OpenSEO"} · Updated{" "}
+            {formatRelativeTime(report.updatedAt)}
           </p>
         </div>
         <div className="actions">
@@ -244,7 +238,7 @@ export async function renderSharePage(
             </svg>
             <span>Share</span>
           </button>
-          <TryButton />
+          {!brand?.whiteLabel && <TryButton />}
         </div>
       </header>
       <iframe
@@ -253,7 +247,10 @@ export async function renderSharePage(
         referrerPolicy="no-referrer"
         title={report.title}
       />
-      <script dangerouslySetInnerHTML={{ __html: SHARE_SCRIPT }} />
+      <script
+        nonce={nonce}
+        dangerouslySetInnerHTML={{ __html: SHARE_SCRIPT }}
+      />
     </Document>,
     200,
   );

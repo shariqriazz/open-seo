@@ -1,5 +1,9 @@
+import { useLocation, useMatches } from "@tanstack/react-router";
 import * as React from "react";
+import { trackMetaPageContent } from "@/lib/meta-pixel";
+import { signupLink, signupSource } from "@/lib/signup-links";
 import {
+  allowsConversions,
   effectivePrivacyChoices,
   hasGlobalPrivacyControl,
   readPrivacyCookie,
@@ -11,9 +15,16 @@ import {
 const OPEN_PRIVACY_CHOICES_EVENT = "openseo:open-privacy-choices";
 const PLAUSIBLE_IGNORE = "plausible_ignore";
 
+declare global {
+  interface Window {
+    __privacyRegion: Promise<boolean>;
+    __signupEntry?: string;
+  }
+}
+
 // Plausible and OpenAnalytics count visits without cookies for everyone (the
-// dialog offers one opt-out for both). The consent-based tracking here is the
-// Meta Pixel and Dub's referral cookie on partner links. Each loads where the
+// dialog offers one opt-out for both). Signup attribution, the Meta Pixel
+// and Dub's referral cookie on partner links each run where the
 // visitor's choice or region allows it; where opt-in is required, visitors
 // from a partner link or one of our Meta ads are asked. The footer's dialog
 // also holds the app's analytics choice (one shared cookie).
@@ -24,63 +35,123 @@ export function PrivacyChoices() {
   const [view, setView] = React.useState<"none" | "partner" | "ad" | "dialog">(
     "none",
   );
+  const { pathname, searchStr } = useLocation();
+  const source = React.useRef<ReturnType<typeof signupSource> | undefined>(
+    undefined,
+  );
+  // During a client navigation the URL can change before the page resolves.
+  // Subscribe to its canonical link so the visit updates when both agree.
+  const canonical = useMatches({
+    select: (matches) =>
+      matches.at(-1)?.links?.find((link) => link?.rel === "canonical")?.href,
+  });
+
+  // Moving between pages. The pixel isn't running yet for the page the visitor
+  // landed on, so loadMetaPixel reports that one when it loads.
+  React.useEffect(() => trackMetaPageContent(pathname), [pathname]);
 
   React.useEffect(() => {
     const savedChoices = readPrivacyCookie(document.cookie);
     setSaved(savedChoices);
-    if (!hasGlobalPrivacyControl()) {
-      if (isPartnerVisit()) {
-        if (savedChoices) {
-          if (savedChoices.referrals) loadReferralAttribution();
-        } else {
-          void fetchOptIn().then((required) => {
-            setOptIn(required);
-            if (required) setView("partner");
-            else loadReferralAttribution();
-          });
-        }
-      }
-      // Without a saved Meta choice, /js/meta.js applies the region default
-      // itself. Only an ad visit, which gets the prompt where opt-in is
-      // required, looks up the region here.
-      if (
-        savedChoices?.advertising === undefined &&
-        isMetaAdVisit() &&
-        !isPartnerVisit()
-      ) {
-        void fetchOptIn().then((required) => {
-          setOptIn(required);
-          if (required) setView("ad");
-          else loadMetaPixel();
-        });
-      } else if (savedChoices?.advertising !== false) {
-        loadMetaPixel();
-      }
+    const gpc = hasGlobalPrivacyControl();
+    const partner = isPartnerVisit();
+    const ad =
+      !partner && isMetaAdVisit() && savedChoices?.advertising === undefined;
+    if (!gpc) {
+      if (savedChoices?.referrals) loadReferralAttribution();
+      if (!ad && savedChoices?.advertising !== false) loadMetaPixel();
     }
-
+    void window.__privacyRegion.then((required) => {
+      setOptIn(required);
+      if (gpc) return;
+      if (!savedChoices && partner) {
+        if (required) setView("partner");
+        else loadReferralAttribution();
+      } else if (ad) {
+        if (required) setView("ad");
+        else loadMetaPixel();
+      }
+    });
     const open = () => setView("dialog");
     window.addEventListener(OPEN_PRIVACY_CHOICES_EVENT, open);
     return () => window.removeEventListener(OPEN_PRIVACY_CHOICES_EVENT, open);
   }, []);
 
-  // The dialog shows region defaults for choices the visitor hasn't made.
-  const needsRegion = saved?.advertising === undefined;
   React.useEffect(() => {
-    if (view === "dialog" && needsRegion && optIn === null) {
-      void fetchOptIn().then(setOptIn);
+    if (!canonical || new URL(canonical).pathname !== pathname) return;
+    const page = new URL(location.href);
+    const allowed = (required = optIn) =>
+      allowsConversions(document.cookie, required, hasGlobalPrivacyControl());
+    // The visitor may follow a router link while the region lookup is in
+    // flight. Only read the original campaign once the decision allows it.
+    if (optIn === null && !allowed()) {
+      void window.__privacyRegion.then((required) => {
+        if (allowed(required)) {
+          source.current ??= signupSource(
+            page,
+            document.referrer,
+            undefined,
+            window.__signupEntry,
+          );
+        }
+        delete window.__signupEntry;
+      });
+      return;
     }
-  }, [view, needsRegion, optIn]);
+    if (!allowed()) {
+      source.current = undefined;
+      delete window.__signupEntry;
+      return;
+    }
+    const entry = signupSource(
+      page,
+      document.referrer,
+      source.current,
+      window.__signupEntry,
+    );
+    delete window.__signupEntry;
+    source.current = entry;
+
+    // Router links keep the entry in memory. Only decorate native navigations
+    // at click time, including links rendered after a free tool finishes.
+    const follow = (event: MouseEvent) => {
+      if (event.defaultPrevented || !(event.target instanceof Element)) return;
+      const link = event.target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || link.hasAttribute("download") || !allowed()) return;
+      const original = link.getAttribute("href");
+      if (!original) return;
+      const href = signupLink(new URL(link.href), page, entry);
+      if (!href) return;
+      link.href = href;
+      setTimeout(() => {
+        if (link.href === href) link.setAttribute("href", original);
+      }, 0);
+    };
+    document.addEventListener("click", follow);
+    document.addEventListener("auxclick", follow);
+    return () => {
+      document.removeEventListener("click", follow);
+      document.removeEventListener("auxclick", follow);
+    };
+  }, [canonical, pathname, searchStr, saved, optIn]);
 
   const choices =
-    !needsRegion || optIn !== null
+    optIn !== null
       ? effectivePrivacyChoices({
           saved,
-          optIn: optIn ?? false,
+          optIn,
           globalPrivacyControl: hasGlobalPrivacyControl(),
         })
       : null;
 
-  function save(next: Choices) {
+  // Panels open at the bottom of the screen, where /start keeps its sticky
+  // sign-up bar. The bar hides while this attribute is set.
+  const panelOpen = choices !== null && view !== "none";
+  React.useEffect(() => {
+    document.documentElement.toggleAttribute("data-privacy-panel", panelOpen);
+  }, [panelOpen]);
+
+  function save(next: Choices, conversions?: boolean) {
     // A loaded script can't be unloaded; a reload stops it.
     const stopScripts =
       (!next.referrals &&
@@ -89,8 +160,8 @@ export function PrivacyChoices() {
         document.querySelector("script[data-openseo-meta]") !== null) ||
       (localStorage.getItem(PLAUSIBLE_IGNORE) === "true" &&
         document.querySelector("script[data-openseo-openanalytics]") !== null);
-    savePrivacyChoices(next);
-    setSaved(next);
+    savePrivacyChoices(next, conversions);
+    setSaved(readPrivacyCookie(document.cookie));
     setView("none");
     if (next.advertising) loadMetaPixel();
     if (next.referrals) loadReferralAttribution();
@@ -112,7 +183,8 @@ export function PrivacyChoices() {
     return (
       <Prompt onAnswer={(advertising) => save({ ...choices, advertising })}>
         You came from one of our ads on Facebook or Instagram. Can Meta measure
-        whether it led to a sign-up or subscription?
+        whether it led to a sign-up, a setup step (adding a website, connecting
+        Search Console or an AI agent) or a subscription?
       </Prompt>
     );
   }
@@ -121,6 +193,11 @@ export function PrivacyChoices() {
     <Panel className="max-w-md">
       <ChoicesForm
         initial={choices}
+        conversions={allowsConversions(
+          document.cookie,
+          optIn,
+          hasGlobalPrivacyControl(),
+        )}
         onSave={save}
         onCancel={() => setView("none")}
       />
@@ -130,14 +207,17 @@ export function PrivacyChoices() {
 
 function ChoicesForm({
   initial,
+  conversions,
   onSave,
   onCancel,
 }: {
   initial: Choices;
-  onSave: (choices: Choices) => void;
+  conversions: boolean;
+  onSave: (choices: Choices, conversions: boolean) => void;
   onCancel: () => void;
 }) {
   const [draft, setDraft] = React.useState(initial);
+  const [measure, setMeasure] = React.useState(conversions);
   const [countVisits, setCountVisits] = React.useState(
     () => localStorage.getItem(PLAUSIBLE_IGNORE) !== "true",
   );
@@ -151,7 +231,7 @@ function ChoicesForm({
         // and the root loader skips OpenAnalytics.
         if (countVisits) localStorage.removeItem(PLAUSIBLE_IGNORE);
         else localStorage.setItem(PLAUSIBLE_IGNORE, "true");
-        onSave(draft);
+        onSave(draft, measure);
       }}
     >
       <p className="font-semibold text-neutral-900">Your privacy choices</p>
@@ -169,6 +249,17 @@ function ChoicesForm({
           onChange={(analytics) => setDraft({ ...draft, analytics })}
         />
         <ChoiceRow
+          label="Conversion measurement"
+          description={
+            gpc
+              ? "Off because your browser sends Global Privacy Control."
+              : "We save the pages, referring site and campaign from your signup link to see which visits lead to purchases."
+          }
+          checked={measure && !gpc}
+          disabled={gpc}
+          onChange={setMeasure}
+        />
+        <ChoiceRow
           label="Partner referrals"
           description={
             gpc
@@ -184,7 +275,7 @@ function ChoicesForm({
           description={
             gpc
               ? "Off because your browser sends Global Privacy Control."
-              : "Lets Meta measure which of our ads lead to sign-ups and subscriptions (Meta Pixel)."
+              : "Lets Meta measure which of our ads lead to sign-ups, setup steps (adding a website, connecting Search Console or an AI agent) and subscriptions (Meta Pixel)."
           }
           checked={draft.advertising && !gpc}
           disabled={gpc}
@@ -225,14 +316,14 @@ function ChoiceRow(props: {
   );
 }
 
-// Bottom left on wider screens, clear of the page's centre column and the
-// Discord button; full width on phones.
+// Bottom left on wider screens, clear of the page's centre column.
+// Full width on phones.
 function Panel(props: { className: string; children: React.ReactNode }) {
   return (
     <div
       role="dialog"
       aria-label="Privacy choices"
-      className={`fixed inset-x-4 bottom-4 z-50 rounded-lg border border-neutral-300 bg-white p-4 text-sm text-neutral-700 shadow-lg sm:right-auto ${props.className}`}
+      className={`fixed inset-x-4 bottom-4 z-50 max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-lg border border-neutral-300 bg-white p-4 text-sm text-neutral-700 shadow-lg sm:right-auto ${props.className}`}
     >
       {props.children}
     </div>
@@ -307,18 +398,6 @@ const isMetaAdVisit = () => {
   return params.has("fbclid") || META_AD_SOURCES.has(source);
 };
 
-// Opt-in is required in the EEA, UK, Switzerland and unknown locations
-// (Cloudflare's CF-IPCountry, read by /api/privacy-region). The page is
-// prerendered, so the browser asks. A failed lookup counts as opt-in.
-async function fetchOptIn(): Promise<boolean> {
-  try {
-    const data: unknown = await (await fetch("/api/privacy-region")).json();
-    return !(data instanceof Object && Reflect.get(data, "optIn") === false);
-  } catch {
-    return true;
-  }
-}
-
 // The Meta Pixel, served first-party by routes/js/meta[.]js.ts. Its `_fbp` and
 // `_fbc` cookies on `.openseo.so` let the app attribute a signup to an ad.
 function loadMetaPixel() {
@@ -331,7 +410,8 @@ function loadMetaPixel() {
   // that tag keeps a save from reloading the page to stop a pixel that never
   // ran, and lets an Allow on this page request the pixel again.
   script.onload = () => {
-    if (!("fbq" in window)) script.remove();
+    if ("fbq" in window) trackMetaPageContent(location.pathname);
+    else script.remove();
   };
   document.head.appendChild(script);
 }

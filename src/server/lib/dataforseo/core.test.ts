@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/lib/runtime-env", () => ({
@@ -6,13 +7,75 @@ vi.mock("@/server/lib/runtime-env", () => ({
   getRequiredEnvValue: vi.fn(async () => "encoded-credentials"),
 }));
 
-import { dataforseoPost } from "@/server/lib/dataforseo/core";
+import { dataforseoGet, dataforseoPost } from "@/server/lib/dataforseo/core";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("DataForSEO transport", () => {
+  it("stops waiting when the original deadline expires", async () => {
+    const request = vi.fn<typeof fetch>(async () =>
+      Response.json({ status_code: 40209 }, { status: 429 }),
+    );
+    vi.stubGlobal("fetch", request);
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      const result = dataforseoPost(
+        "/v3/serp/google/organic/live/advanced",
+        [{ keyword: "seo" }],
+        {
+          signal: controller.signal,
+          retryLimits: true,
+        },
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort();
+      await expect(result).rejects.toMatchObject({ code: "RATE_LIMITED" });
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times failed provider requests without logging task ids or input", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockRejectedValue(new Error("private search")),
+    );
+    await expect(
+      dataforseoGet(
+        "/v3/serp/google/organic/task_get/advanced/private-id?query=private",
+      ),
+    ).rejects.toThrow("private search");
+    expect(info.mock.calls[0]?.[1]).toMatchObject({
+      event: "search.timing",
+      stage: "provider",
+      operation: "/v3/serp/google/organic/task_get",
+      outcome: "threw",
+    });
+    expect(JSON.stringify(info.mock.calls)).not.toContain("private");
+    info.mockRestore();
+  });
+
+  it("logs the failing operation without the receipt, query or provider message", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const envelope = { status_code: 50000, status_message: "private query" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(Response.json(envelope)),
+    );
+
+    const path = "/v3/serp/google/organic/task_get";
+    await expect(
+      dataforseoGet(`${path}/advanced/private-id?query=private`),
+    ).resolves.toEqual(envelope);
+    const event = "dataforseo.upstream-response-failed";
+    expect(warn.mock.calls).toEqual([[event, { event, path, status: 50000 }]]);
+  });
+
   it("retries a transient 5xx on idempotent reads and returns the parsed envelope", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -30,6 +93,25 @@ describe("DataForSEO transport", () => {
     expect(new Headers(init?.headers).get("Authorization")).toBe(
       "Basic encoded-credentials",
     );
+    expect(new Headers(init?.headers).get("Accept-Encoding")).toBe("gzip");
+  });
+
+  // The Docker edition's runtime hands the body over still gzipped because we
+  // set Accept-Encoding ourselves; parsing it raw failed every call.
+  it("inflates a body the runtime left gzipped", async () => {
+    const envelope = { status_code: 20000, tasks: [] };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(gzipSync(JSON.stringify(envelope)), {
+          headers: { "Content-Encoding": "gzip" },
+        }),
+      ),
+    );
+
+    await expect(
+      dataforseoPost("/v3/backlinks/summary/live", []),
+    ).resolves.toEqual(envelope);
   });
 
   // An unverified account answers with HTTP 403 (status_code 40104). Left as
@@ -69,4 +151,25 @@ describe("DataForSEO transport", () => {
       expect(fetchMock).toHaveBeenCalledOnce();
     },
   );
+
+  // Seen in production: headers arrive in time, then the deadline aborts
+  // while the body is still streaming in.
+  it("maps a timeout while reading the body to UPSTREAM_UNAVAILABLE", async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.error(new DOMException("aborted", "TimeoutError"));
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(new Response(body)),
+    );
+
+    await expect(
+      dataforseoPost("/v3/dataforseo_labs/google/ranked_keywords/live", []),
+    ).rejects.toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      name: "DataForSEOTimeoutError",
+    });
+  });
 });

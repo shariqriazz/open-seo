@@ -16,12 +16,15 @@ export function asAppError(error: unknown): AppError | null {
   if (error instanceof Error && isErrorCode(error.message)) {
     return new AppError(error.message, error.message);
   }
+  // Cloudflare's own error when a Worker invocation or a workflow run has
+  // spent its subrequest budget.
+  if (error instanceof Error && error.message.includes("Too many subrequests"))
+    return new AppError("SUBREQUEST_LIMIT", error.message);
   return null;
 }
 
-// The client only ever receives the bare code. Server messages can carry
-// internal detail, so the client maps each code to its own copy and the full
-// message stays in the server logs.
+// The client maps the bare code to its own copy. Messages and causes can
+// contain customer input or internal details.
 export function toClientError(error: unknown): Error {
   return new Error(asAppError(error)?.code ?? "INTERNAL_ERROR");
 }

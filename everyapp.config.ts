@@ -1,9 +1,10 @@
 /**
  * OpenSEO on an Every App gateway (AUTH_MODE=everyapp). The gateway signs
  * people in and decides who may open OpenSEO, serves its MCP tools on the
- * gateway's one connector, and holds the DataForSEO, Context and OpenRouter
- * keys, so a deploy needs no OpenSEO settings to open (its own two,
- * CRAWLER_ACCESS_SECRET and OPENROUTER_MODEL, are optional, below). See
+ * gateway's one connector, and holds the DataForSEO (or treg), Context and
+ * OpenRouter keys, so a deploy needs no OpenSEO settings to open (its own two:
+ * CRAWLER_ACCESS_SECRET, which the deploy generates, and OPENROUTER_MODEL,
+ * an optional feature, below). See
  * docs/maintainers/every-app.md.
  *
  * D1 and KV, one organization (EVERY_APP_ORG_ID, set by the deploy).
@@ -23,6 +24,7 @@ export default {
     d1: ["DB"],
     kv: ["KV"],
     durableObjects: [
+      // Kept for erasing legacy transcripts when a project is deleted.
       { name: "SAM_CHAT", className: "SamChatAgent" },
       // Each audit's crawl state, private to the audit Worker.
       {
@@ -35,6 +37,10 @@ export default {
       { name: "RANK_CHECK_WORKFLOW", className: "RankCheckWorkflow" },
       { name: "AI_VISIBILITY_WORKFLOW", className: "AiVisibilityWorkflow" },
       { name: "LOCAL_RANK_WORKFLOW", className: "LocalRankWorkflow" },
+      {
+        name: "SEARCH_NOTIFICATIONS_WORKFLOW",
+        className: "SearchNotificationsWorkflow",
+      },
       {
         name: "SITE_AUDIT_WORKFLOW",
         className: "SiteAuditWorkflow",
@@ -55,71 +61,200 @@ export default {
     config: "drizzle/sqlite.config.ts",
     binding: "DB",
   },
-  // What the gateway must hold before OpenSEO opens (required, the default)
-  // or may hold (optional: the feature says what is missing where it is
-  // used). `why` is for whoever sets it.
+  // What the gateway must hold before OpenSEO opens. What it may hold
+  // (the feature says what is missing where it is used) is listed in an
+  // optional feature too, under `features`. `why` is for whoever sets it.
   // Through the gateway's AI proxy and its OPENROUTER_API_KEY.
   providers: [
     {
       id: "openrouter",
-      why: "SAM, prompt suggestions and website research run on it.",
+      why: "Prompt suggestions and website research run on it.",
     },
   ],
   // What OpenSEO calls through the gateway with keys only the gateway holds
   // (integrationFetch). An approval covers the app; every call counts
   // against the install's organization (src/server/lib/gateway-attribution.ts).
   capabilities: {
+    // SEO data needs one of these two, so neither is required: each is an
+    // optional feature below, and without both every SEO data page says
+    // how to set one (src/server/lib/provider-access.ts).
     dataforseo: {
       access: "read",
       why: "Keyword, SERP, backlink, local business and AI answer data, including scheduled rank checks. The value is `login:password` from the DataForSEO dashboard, or its base64.",
     },
+    // DataForSEO's calls bought from treg's prepaid balance, for a gateway
+    // without a DataForSEO account (src/server/lib/dataforseo/treg.ts).
+    treg: {
+      access: "read",
+      why: "The same SEO data from DataForSEO, bought per call from a treg balance, for a gateway without a DataForSEO key.",
+    },
     // Audits run without it: the "Render JavaScript" option says an admin
-    // sets it (src/server/lib/audit/rendering-policy.ts).
+    // sets it (src/server/lib/audit/rendering-policy.ts). The web research
+    // MCP tools answer with a setup note without it (lib/context).
     context: {
       access: "read",
-      optional: true,
-      why: "Renders JavaScript-heavy pages when a site audit asks for it.",
+      why: "Renders JavaScript-heavy pages in site audits and powers the web research MCP tools (search, scraping, crawling, news, brands, styleguides, companies, and people).",
     },
-    // The gateway holds the Google client and each member's connection
-    // (Every App → Settings → Connected accounts); Search Console and GA4
-    // reads go through it with the member's token (src/server/features/
-    // google/gatewayGoogle.ts). Without it the Google cards say so.
+    // The gateway holds the Google client and each member's connection to
+    // OpenSEO, made from OpenSEO's Connect button; Search Console and GA4
+    // reads go through it with a member's token (src/server/features/
+    // google/gatewayGoogle.ts). Google's own scopes, read only; the gateway
+    // adds the identity scopes and refuses a token carrying more. Without
+    // a Google client the Google cards say so.
     "google-workspace": {
-      // "read" is what OpenSEO needs (the three sets below are read-only and
-      // the gateway holds every call to them); the published CLI (0.3.0-rc.3)
-      // still lists the Google client as write-only, so "write" until rc.4.
+      scopes: ["webmasters.readonly", "analytics.readonly"],
+      why: "Search Console and GA4 reads for your sites, with the Google account you connect in OpenSEO.",
+    },
+    // The gateway's one PostHog key reads every project's analytics
+    // (src/server/features/analytics/gatewayAnalytics.ts). HogQL queries are
+    // POSTs, which the gateway counts as write; the key's own scopes keep it
+    // read only.
+    posthog: {
       access: "write",
-      optional: true,
-      scopes: ["identity", "search-console.read", "analytics.read"],
-      why: "Search Console and GA4 reads for your sites, with the Google account you connect in Every App.",
+      why: "PostHog analytics for your sites: organic traffic, landing pages and conversions, read with HogQL queries (POST requests).",
+    },
+    // The gateway's one Umami key reads every project's website, on Umami
+    // Cloud or the self-hosted host UMAMI_HOST names. Every read is a GET.
+    umami: {
+      access: "read",
+      why: "Umami analytics for your sites: organic traffic, landing pages and custom events.",
+    },
+    // The gateway's one Plausible key reads every project's site, on
+    // Plausible Cloud or the Community Edition host PLAUSIBLE_HOST names.
+    // Stats queries are POSTs, which the gateway counts as write; a Stats API
+    // key only reads.
+    plausible: {
+      access: "write",
+      why: "Plausible analytics for your sites: organic traffic, landing pages and goals, read with Stats API queries (POST requests).",
     },
   },
   // OpenSEO's own, on its Workers (`pnpm everyapp secret set <NAME> --app
-  // openseo`). Without CRAWLER_ACCESS_SECRET the crawler-access form says so
-  // (src/client/features/crawler-access/CrawlerAccessForm.tsx); without
-  // OPENROUTER_MODEL the default in src/server/lib/openrouter.ts is used.
+  // openseo`). The deploy generates CRAWLER_ACCESS_SECRET when it's unset.
   secrets: [
     {
       name: "CRAWLER_ACCESS_SECRET",
-      optional: true,
-      why: "Encrypts the Shopify crawler-access signatures that audits of protected stores send. Any string of 32+ characters, e.g. `openssl rand -base64 32`.",
-    },
-    {
-      name: "OPENROUTER_MODEL",
-      optional: true,
-      why: "Picks the OpenRouter model for SAM, prompt suggestions and website research (default openai/gpt-5.6-luna). The key itself is the gateway's OPENROUTER_API_KEY.",
+      generate: true,
+      why: "Encrypts the Shopify crawler-access signatures that audits of protected stores send.",
     },
   ],
+  // Optional, each all or nothing: OpenSEO opens without them.
+  features: {
+    dataforseo: {
+      name: "DataForSEO",
+      why: "Keyword, SERP, backlink, local business and AI answer data, including scheduled rank checks. Set this or treg.",
+      steps: [
+        "Request API credentials at https://app.dataforseo.com/api-access",
+        "The value is your API login and password as `login:password`, or its base64.",
+      ],
+      capabilities: ["dataforseo"],
+    },
+    // Used only when the gateway has no DataForSEO key.
+    treg: {
+      name: "treg",
+      why: "The same SEO data without a DataForSEO account, bought per call from a prepaid treg balance. Set this or DataForSEO.",
+      steps: ["Create a team at https://treg.to and copy its API token."],
+      capabilities: ["treg"],
+    },
+    // Audits run without it: the "Render JavaScript" option says an admin
+    // sets it (src/server/lib/audit/rendering-policy.ts).
+    rendering: {
+      name: "JavaScript rendering",
+      why: "Renders JavaScript-heavy pages in site audits and powers the web research MCP tools (search, scraping, crawling, news, brands, styleguides, companies, and people).",
+      steps: [
+        "Create a Context account and copy its API key: https://www.context.dev",
+      ],
+      capabilities: ["context"],
+    },
+    // Without a key Local SEO maps say Google Maps is not configured and
+    // reports draw the grid without a basemap
+    // (src/server/features/local-seo/services/GoogleMapsService.ts).
+    maps: {
+      name: "Google Maps",
+      why: "Draws the Google basemap behind Local SEO rank grids and in reports. Optionally shows the city at each grid center.",
+      steps: [
+        "Enable billing and the Map Tiles API: https://console.cloud.google.com/apis/library/tile.googleapis.com",
+        "For grid cities, also enable the Geocoding API and set a daily quota. Google bills these lookups separately.",
+        "Restrict the key to the APIs you enabled: https://console.cloud.google.com/apis/credentials",
+      ],
+      secrets: [
+        {
+          name: "GOOGLE_MAPS_API_KEY",
+          how: "The Map Tiles API key from Google Cloud: https://console.cloud.google.com/apis/credentials",
+        },
+      ],
+    },
+    // Without a Google client the Google cards say so.
+    google: {
+      name: "Search Console and GA4",
+      why: "Search Console and GA4 reads for your sites, with the Google account each member connects in OpenSEO.",
+      steps: [
+        "Enable the Search Console API: https://console.cloud.google.com/apis/library/searchconsole.googleapis.com",
+        "Enable the Analytics Admin and Data APIs: https://console.cloud.google.com/apis/library/analyticsadmin.googleapis.com and https://console.cloud.google.com/apis/library/analyticsdata.googleapis.com",
+        "Create an OAuth client of type Web application: https://console.cloud.google.com/apis/credentials",
+        "Redirect URI: {gatewayUrl}/connect/google-workspace/callback. Consent screen scopes: webmasters.readonly and analytics.readonly.",
+      ],
+      capabilities: ["google-workspace"],
+    },
+    // Without a key the PostHog card says so.
+    posthog: {
+      name: "PostHog",
+      why: "PostHog analytics for your sites on the dashboard and in agents' reports.",
+      steps: [
+        "Create a personal API key with the project:read and query:read scopes, in the region your PostHog projects live in: https://us.posthog.com/settings/user-api-keys (or eu.posthog.com).",
+      ],
+      capabilities: ["posthog"],
+    },
+    // Without a key the Umami card says so.
+    umami: {
+      name: "Umami",
+      why: "Umami analytics for your sites on the dashboard and in agents' reports.",
+      steps: [
+        "Sign in to Umami as a user who can view your websites (view-only is enough), open Settings, API keys, and create a key. Self-hosted Umami needs version 3.4 or later.",
+        "Set UMAMI_HOST to your self-hosted Umami's host, such as umami.example.com, or to api.umami.is for Umami Cloud.",
+      ],
+      capabilities: ["umami"],
+    },
+    // Without a key the Plausible card says so.
+    plausible: {
+      name: "Plausible",
+      why: "Plausible analytics for your sites on the dashboard and in agents' reports.",
+      steps: [
+        "In Plausible, open Account settings, API keys, and create a Stats API key. On Plausible Cloud the Stats API needs the Business plan; Community Edition needs version 3.0 or later.",
+        "Set PLAUSIBLE_HOST to your Community Edition's host, such as plausible.example.com, or to plausible.io for Plausible Cloud.",
+      ],
+      capabilities: ["plausible"],
+    },
+    // Without it the default in src/server/lib/openrouter.ts is used.
+    model: {
+      name: "OpenRouter model",
+      why: "Picks the model for AI Visibility prompt suggestions and website research. The agent also uses this model unless you set an agent model.",
+      secrets: [
+        {
+          name: "OPENROUTER_MODEL",
+          how: "An OpenRouter model id, e.g. ~openai/gpt-luna-latest: https://openrouter.ai/models",
+        },
+      ],
+    },
+    "agent-model": {
+      name: "Agent model",
+      why: "Agent chat and suggested questions use the latest GPT Luna unless you set either model.",
+      secrets: [
+        {
+          name: "AGENT_MODEL",
+          how: "An OpenRouter model ID that supports tools and streaming.",
+        },
+      ],
+    },
+  },
   // Both Workers, from cloudflare.config.ts and vite-plugin-every-app.ts.
   build: "pnpm build:report-widgets && AUTH_MODE=everyapp pnpm exec vite build",
   dev: "pnpm build:report-widgets && AUTH_MODE=everyapp pnpm exec vite dev --host 127.0.0.1",
-  // Nothing reaches OpenSEO without a signed-in member: report sharing and
-  // the other unauthenticated routes are hosted-only, and the gateway's tool
-  // calls (`/__everyapp/tools/*`) carry their own gateway-signed tokens.
   // Every member opens OpenSEO once it is installed, like the other three
   // launch apps (OpenCRM, OpenAnalytics, Agentic Inbox): the documented
   // default for them. Without it a fresh install opens to owners and admins
   // only, and an admin grants the rest by hand.
   access: "everyone",
+  // App pages require a signed-in member. The gateway's tool calls
+  // carry their own signed tokens.
   public: [],
 } as const;

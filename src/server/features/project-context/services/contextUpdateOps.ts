@@ -3,6 +3,7 @@ import { AppError } from "@/server/lib/errors";
 import {
   CUSTOM_SECTION_KEY_PREFIX,
   PROSE_MAX_CHARS,
+  RESEARCH_LOG_SUMMARY_MAX_CHARS,
   type KeyPageRole,
   type ProjectContextUpdate,
 } from "@/types/schemas/projectContext";
@@ -37,8 +38,7 @@ function normalizeKeyPageUrl(raw: string): string {
 
 // Turning a batch of patch ops into the writes it implies. Kept apart from the
 // service because none of it touches storage: it trims, normalizes and checks
-// the caps that keep a project's context small enough to inject into every SAM
-// turn and return cheaply from MCP.
+// the size limits on project context returned to MCP clients.
 const MAX_CUSTOM_SECTIONS = 20;
 const MAX_COMPETITORS = 100;
 const MAX_KEY_PAGES = 100;
@@ -62,6 +62,7 @@ function dedupeBy<T>(rows: T[], key: (row: T) => string): T[] {
 // The write each patch op resolves to, once its content is trimmed, its
 // domains/urls are normalized and the caps have been checked.
 type ResolvedOp =
+  | { kind: "setBrandName"; brandName: string | null }
   | {
       kind: "upsertSection";
       key: string;
@@ -105,6 +106,14 @@ export function resolveContextUpdates(
   const resolved: ResolvedOp[] = [];
 
   const resolveOne = (update: ProjectContextUpdate) => {
+    if ("brandName" in update) {
+      resolved.push({
+        kind: "setBrandName",
+        brandName: update.brandName || null,
+      });
+      return;
+    }
+
     if ("section" in update) {
       const content = update.content.trim();
       assertProseFits(content);
@@ -227,9 +236,17 @@ export function resolveContextUpdates(
       return;
     }
 
+    const { summary } = update.appendResearchLog;
     resolved.push({
       kind: "appendResearchLog",
-      summary: update.appendResearchLog.summary,
+      summary:
+        summary.length > RESEARCH_LOG_SUMMARY_MAX_CHARS
+          ? // Drops a high surrogate the cut left without its pair (an emoji).
+            `${summary
+              .slice(0, RESEARCH_LOG_SUMMARY_MAX_CHARS - 1)
+              .replace(/[\uD800-\uDBFF]$/, "")
+              .trimEnd()}…`
+          : summary,
     });
   };
 

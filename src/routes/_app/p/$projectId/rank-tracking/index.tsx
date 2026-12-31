@@ -1,3 +1,5 @@
+import { queryClient as appQueryClient } from "@/client/tanstack-db/queryClient";
+import { rankSummariesQueryOptions } from "@/client/features/rank-tracking/queries";
 import { useState } from "react";
 import {
   createFileRoute,
@@ -5,9 +7,8 @@ import {
   useNavigate,
 } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { RankTrackingDomainList } from "@/client/features/rank-tracking/RankTrackingDomainList";
-import { RankTrackingConfigModal } from "@/client/features/rank-tracking/RankTrackingConfigModal";
-import { RankTrackingChangesAlert } from "@/client/features/rank-tracking/RankTrackingChangesAlert";
+import { TrackerListPage } from "@/client/features/rank-tracking/optic/TrackerListPage";
+import { TrackerFormDialog } from "@/client/features/rank-tracking/optic/TrackerFormDialog";
 import { rankTrackingListSearchSchema } from "@/types/schemas/rank-tracking-search";
 
 export const Route = createFileRoute("/_app/p/$projectId/rank-tracking/")({
@@ -17,6 +18,11 @@ export const Route = createFileRoute("/_app/p/$projectId/rank-tracking/")({
   search: {
     middlewares: [stripSearchParams({ q: "" })],
   },
+  loader: ({ params }) => {
+    void appQueryClient.prefetchQuery(
+      rankSummariesQueryOptions(params.projectId),
+    );
+  },
   component: RankTrackingIndex,
 });
 
@@ -25,7 +31,7 @@ function RankTrackingIndex() {
   const navigate = useNavigate();
   const search = Route.useSearch();
   const queryClient = useQueryClient();
-  const [showConfigModal, setShowConfigModal] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
 
   const invalidateConfigs = () => {
     void queryClient.invalidateQueries({
@@ -37,9 +43,8 @@ function RankTrackingIndex() {
   };
 
   return (
-    <div className="space-y-3">
-      <RankTrackingChangesAlert />
-      <RankTrackingDomainList
+    <>
+      <TrackerListPage
         projectId={projectId}
         search={search}
         onSearchChange={(next) => {
@@ -49,17 +54,16 @@ function RankTrackingIndex() {
             replace: true,
           });
         }}
-        onAddDomain={() => setShowConfigModal(true)}
+        onAddDomain={() => setShowAdd(true)}
       />
-
-      {showConfigModal && (
-        <RankTrackingConfigModal
+      {showAdd ? (
+        <TrackerFormDialog
           projectId={projectId}
           existingConfig={null}
-          onClose={() => setShowConfigModal(false)}
+          onClose={() => setShowAdd(false)}
           onConfigCreated={invalidateConfigs}
           onSaved={(createdConfigId) => {
-            setShowConfigModal(false);
+            setShowAdd(false);
             invalidateConfigs();
             if (createdConfigId) {
               void navigate({
@@ -69,7 +73,7 @@ function RankTrackingIndex() {
             }
           }}
         />
-      )}
-    </div>
+      ) : null}
+    </>
   );
 }

@@ -9,7 +9,7 @@ import {
 } from "@/client/lib/error-messages";
 import { AuthErrorCard } from "@/client/components/AuthErrorCard";
 import { QueryError } from "@/client/components/QueryState";
-import { SkeletonPage } from "@/client/components/SkeletonPresets";
+import { DashboardSkeleton } from "@/client/features/dashboard/DashboardPage";
 import { StatusScreen } from "@/client/components/StatusScreen";
 import { SUBSCRIBE_ROUTE } from "@/shared/billing";
 
@@ -31,10 +31,15 @@ function IndexRedirect() {
   });
 
   useEffect(() => {
-    // getProjects always returns at least one project.
+    // getProjects returns at least one project, except to a member with none
+    // picked.
     const projectId = lastProjectId ?? data?.[0]?.id;
     if (!projectId) return;
-    void navigate({ to: "/p/$projectId", params: { projectId } });
+    void navigate({
+      to: "/p/$projectId",
+      params: { projectId },
+      replace: true,
+    });
   }, [lastProjectId, data, navigate]);
 
   useEffect(() => {
@@ -42,7 +47,7 @@ function IndexRedirect() {
       return;
     }
 
-    void navigate({ href: SUBSCRIBE_ROUTE });
+    void navigate({ href: SUBSCRIBE_ROUTE, replace: true });
   }, [error, navigate]);
 
   if (isError) {
@@ -75,6 +80,15 @@ function IndexRedirect() {
     );
   }
 
-  // Shaped like the page it is about to open.
-  return <SkeletonPage />;
+  if (data?.length === 0 && !lastProjectId) {
+    return (
+      <StatusScreen
+        title="No projects yet"
+        description="You don't have access to any projects in this organization. Ask an admin to add you to one."
+      />
+    );
+  }
+
+  // The dashboard's own skeleton, so opening it changes nothing on screen.
+  return <DashboardSkeleton />;
 }

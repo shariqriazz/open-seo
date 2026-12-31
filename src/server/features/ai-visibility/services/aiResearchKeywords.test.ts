@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
+  getTracker,
   listCompetitors,
   listResearchKeywords,
   research,
@@ -8,6 +9,7 @@ const {
   prepareWebsiteTracking,
   startWebsiteTrackingRun,
 } = vi.hoisted(() => ({
+  getTracker: vi.fn(),
   listCompetitors: vi.fn(),
   listResearchKeywords: vi.fn(),
   research: vi.fn(),
@@ -58,7 +60,7 @@ vi.mock(
   }),
 );
 vi.mock("../repositories/AiVisibilityRepository", () => ({
-  AiVisibilityRepository: { listResearchKeywords },
+  AiVisibilityRepository: { getTracker, listResearchKeywords },
 }));
 vi.mock("@/server/features/projects/services/websiteResearch", () => ({
   researchWebsite: research,
@@ -95,13 +97,34 @@ describe("runAiResearchSetup", () => {
     });
   });
 
-  it("does nothing when keywords were saved meanwhile", async () => {
-    listResearchKeywords.mockResolvedValue(["rank tracker"]);
+  it("does nothing when a tracker was created meanwhile", async () => {
+    getTracker.mockResolvedValueOnce({ id: "tracker" });
 
     await expect(
       runAiResearchSetup({ projectId: "project" }, customer),
     ).resolves.toEqual({ review: null });
     expect(research).not.toHaveBeenCalled();
+  });
+
+  it("seeds tracking from saved keywords instead of generating new ones", async () => {
+    listResearchKeywords.mockResolvedValue(["rank tracker", "seo tool"]);
+    listCompetitors.mockResolvedValue([{ domain: "ahrefs.com" }]);
+
+    await runAiResearchSetup({ projectId: "project" }, customer);
+
+    expect(research).toHaveBeenCalledWith(
+      "openseo.so",
+      expect.objectContaining({ id: "project" }),
+      { ...customer, projectId: "project" },
+      { promptSavedTopics: true },
+    );
+    expect(prepareWebsiteTracking).toHaveBeenCalledWith(
+      {
+        projectId: "project",
+        suggestedTopics: ["rank tracker", "seo tool"].map(topic),
+      },
+      expect.objectContaining({ id: "project" }),
+    );
   });
 
   it("runs newly seeded tracking once only for in-app setup", async () => {
@@ -127,11 +150,34 @@ describe("runAiResearchSetup", () => {
 });
 
 describe("getAiResearchSetup", () => {
+  it("does not count saved keywords without a tracker as set up", async () => {
+    listResearchKeywords.mockResolvedValue(["rank tracker"]);
+    listCompetitors.mockResolvedValue([]);
+    workflow.get.mockRejectedValue(new Error("not found"));
+
+    await expect(getAiResearchSetup("project")).resolves.toMatchObject({
+      keywords: ["rank tracker"],
+      status: "none",
+    });
+  });
+
+  it("counts a tracker saved without research keywords as set up", async () => {
+    listResearchKeywords.mockResolvedValue([]);
+    listCompetitors.mockResolvedValue([]);
+    getTracker.mockResolvedValueOnce({ id: "tracker" });
+    workflow.get.mockRejectedValue(new Error("not found"));
+
+    await expect(getAiResearchSetup("project")).resolves.toMatchObject({
+      status: "ready",
+    });
+  });
+
   it.each([
     [
       "AppError: We couldn't read this website. Check the URL and try again.",
       "website_unreadable",
     ],
+    ["Error: Too many subrequests.", "subrequest_limit"],
     ["Error: connect ECONNREFUSED 10.0.0.5:5432", null],
   ])("surfaces only a known failure cause for %s", async (message, failure) => {
     listResearchKeywords.mockResolvedValue([]);
@@ -151,6 +197,25 @@ describe("getAiResearchSetup", () => {
 });
 
 describe("startAiResearchSetup", () => {
+  it("does not restart setup started by another request during admission", async () => {
+    listResearchKeywords.mockResolvedValue([]);
+    listCompetitors.mockResolvedValue([]);
+    const restart = vi.fn();
+    workflow.get
+      .mockRejectedValueOnce(new Error("not found"))
+      .mockResolvedValueOnce({
+        status: async () => ({ status: "running" }),
+        restart,
+      });
+
+    const setup = await startAiResearchSetup(
+      { projectId: "project" },
+      customer,
+    );
+    expect(restart).not.toHaveBeenCalled();
+    expect(setup).toMatchObject({ status: "running", started: false });
+  });
+
   it("does not start a second paid run while one is running, such as after a reload", async () => {
     listResearchKeywords.mockResolvedValue([]);
     listCompetitors.mockResolvedValue([]);
@@ -161,7 +226,7 @@ describe("startAiResearchSetup", () => {
 
     await expect(
       startAiResearchSetup({ projectId: "project" }, customer),
-    ).resolves.toMatchObject({ status: "running" });
+    ).resolves.toMatchObject({ status: "running", started: false });
     expect(workflow.create).not.toHaveBeenCalled();
   });
 
@@ -170,12 +235,13 @@ describe("startAiResearchSetup", () => {
     listCompetitors.mockResolvedValue([]);
     workflow.get.mockRejectedValue(new Error("not found"));
 
-    await startAiResearchSetup(
+    const setup = await startAiResearchSetup(
       { projectId: "project" },
       // A request context also carries objects a workflow cannot serialize.
       { ...customer, project: { id: "project" } } as typeof customer,
     );
 
+    expect(setup.started).toBe(true);
     expect(workflow.create).toHaveBeenCalledWith({
       id: "ai-research-setup-project",
       params: {

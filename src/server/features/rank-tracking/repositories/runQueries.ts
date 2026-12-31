@@ -1,7 +1,19 @@
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  getTableColumns,
+  gte,
+  inArray,
+  isNull,
+} from "drizzle-orm";
 import type { InferInsertModel } from "drizzle-orm";
+import { chunk, pick } from "remeda";
 import { db } from "@/db";
-import { rankCheckRuns, rankSnapshots } from "@/db/schema";
+import { rankCheckRuns, rankSnapshots, rankTrackingConfigs } from "@/db/schema";
+import { toRankTrackingTimestamp } from "@/server/features/rank-tracking/rankTrackingTimestamps";
+import { devicesCount } from "@/shared/rank-tracking";
+import { excludedValues, rowsPerInsert } from "@/db/bulkInsert";
 import { executeInBatches } from "@/db/runBatch";
 
 // ---------------------------------------------------------------------------
@@ -31,25 +43,26 @@ export async function tryCreateRun(data: {
   return Boolean(inserted[0]);
 }
 
+/**
+ * Updates a run that is still pending or running, and reports whether it did.
+ * A completed or failed run is final: the stale-run cleanup and the workflow
+ * can race, and the loser must not bring a finished run back to life.
+ */
 export async function updateRun(
   runId: string,
   data: Partial<InferInsertModel<typeof rankCheckRuns>>,
 ) {
-  await db.update(rankCheckRuns).set(data).where(eq(rankCheckRuns.id, runId));
-}
-
-/**
- * Record why a keyword failed, first reason wins. Batch steps call this on
- * each rejection so finalize can show the vendor's actual message instead of
- * a generic "could not be checked".
- */
-export async function setRunErrorIfEmpty(runId: string, errorMessage: string) {
-  await db
+  const updated = await db
     .update(rankCheckRuns)
-    .set({ errorMessage })
+    .set(data)
     .where(
-      and(eq(rankCheckRuns.id, runId), isNull(rankCheckRuns.errorMessage)),
-    );
+      and(
+        eq(rankCheckRuns.id, runId),
+        inArray(rankCheckRuns.status, ["pending", "running"]),
+      ),
+    )
+    .returning({ id: rankCheckRuns.id });
+  return updated.length > 0;
 }
 
 export async function getRunById(runId: string) {
@@ -89,6 +102,48 @@ export async function getActiveRunForConfig(configId: string) {
   return rows[0] ?? null;
 }
 
+/** The project's configs with a pending or running check. */
+export async function getConfigIdsWithActiveRun(projectId: string) {
+  const rows = await db
+    .select({ configId: rankCheckRuns.configId })
+    .from(rankCheckRuns)
+    .where(
+      and(
+        eq(rankCheckRuns.projectId, projectId),
+        inArray(rankCheckRuns.status, ["pending", "running"]),
+      ),
+    );
+  return new Set(rows.map((row) => row.configId));
+}
+
+/**
+ * Task units (keywords × devices) of every check still pending or running,
+ * across all organizations. Runs started before `since` are left out: a stuck
+ * run stays "running" until its tracker is checked again.
+ */
+export async function getTaskUnitsInFlight(since: Date) {
+  const runs = await db
+    .select({
+      keywordsTotal: rankCheckRuns.keywordsTotal,
+      devices: rankTrackingConfigs.devices,
+    })
+    .from(rankCheckRuns)
+    .innerJoin(
+      rankTrackingConfigs,
+      eq(rankCheckRuns.configId, rankTrackingConfigs.id),
+    )
+    .where(
+      and(
+        inArray(rankCheckRuns.status, ["pending", "running"]),
+        gte(rankCheckRuns.startedAt, toRankTrackingTimestamp(since)),
+      ),
+    );
+  return runs.reduce(
+    (units, run) => units + run.keywordsTotal * devicesCount(run.devices),
+    0,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
@@ -104,17 +159,19 @@ export async function insertSnapshots(
   // max(id) (e.g. after a data import that copied explicit ids). Scoping the
   // clause to the intended dedupe index keeps re-runs idempotent while letting
   // a pk collision surface as a loud duplicate-key error instead of data loss.
-  await executeInBatches(snapshots, (tx, snapshot) =>
-    tx
-      .insert(rankSnapshots)
-      .values(snapshot)
-      .onConflictDoNothing({
-        target: [
-          rankSnapshots.runId,
-          rankSnapshots.trackingKeywordId,
-          rankSnapshots.device,
-        ],
-      }),
+  await executeInBatches(
+    chunk(snapshots, rowsPerInsert(rankSnapshots)),
+    (tx, rows) =>
+      tx
+        .insert(rankSnapshots)
+        .values(rows)
+        .onConflictDoNothing({
+          target: [
+            rankSnapshots.runId,
+            rankSnapshots.trackingKeywordId,
+            rankSnapshots.device,
+          ],
+        }),
   );
 }
 
@@ -124,22 +181,35 @@ export async function upsertSnapshots(
     Omit<InferInsertModel<typeof rankSnapshots>, "id" | "checkedAt">
   >,
 ) {
-  await executeInBatches(snapshots, (tx, snapshot) =>
-    tx
-      .insert(rankSnapshots)
-      .values(snapshot)
-      .onConflictDoUpdate({
-        target: [
-          rankSnapshots.runId,
-          rankSnapshots.trackingKeywordId,
-          rankSnapshots.device,
-        ],
-        set: {
-          position: snapshot.position,
-          url: snapshot.url,
-          serpFeatures: snapshot.serpFeatures,
-        },
-      }),
+  await executeInBatches(
+    chunk(snapshots, rowsPerInsert(rankSnapshots)),
+    (tx, rows) =>
+      tx
+        .insert(rankSnapshots)
+        .values(rows)
+        .onConflictDoUpdate({
+          target: [
+            rankSnapshots.runId,
+            rankSnapshots.trackingKeywordId,
+            rankSnapshots.device,
+          ],
+          set: excludedValues(
+            pick(getTableColumns(rankSnapshots), [
+              "position",
+              "url",
+              "serpFeatures",
+            ]),
+          ),
+        }),
+  );
+}
+
+/** Replace the ranking URL of saved snapshots. */
+export async function updateSnapshotUrls(
+  updates: Array<{ id: number; url: string }>,
+) {
+  await executeInBatches(updates, (tx, { id, url }) =>
+    tx.update(rankSnapshots).set({ url }).where(eq(rankSnapshots.id, id)),
   );
 }
 

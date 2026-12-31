@@ -1,16 +1,14 @@
+import { clampSerpDepth } from "@/server/lib/serp-results";
 import { env } from "cloudflare:workers";
-import {
-  customerHasPaidPlan,
-  type BillingCustomerContext,
-} from "@/server/billing/subscription";
-import {
-  createDataforseoClient,
-  fetchKeywordMetricsForList,
-} from "@/server/lib/dataforseo";
+import { sortBy } from "remeda";
+import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { RankTrackingRepository } from "@/server/features/rank-tracking/repositories/RankTrackingRepository";
 import { assertSerpLocationNameAccepted } from "@/server/lib/dataforseo/serp-location-validate";
 import { AppError } from "@/server/lib/errors";
-import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
+import {
+  resolveRankCheckSerpPlan,
+  type SerpProvider,
+} from "@/server/lib/serp-provider";
 import type {
   RankCheckScheduleTime,
   RankTrackingConfig,
@@ -21,25 +19,26 @@ import {
   reconcileActiveRankCheckRun,
 } from "./rankCheckRunGuards";
 import {
-  estimateRankCheckCredits,
+  isRankCheckDelayed,
+  isScheduledCheckQueued,
   MAX_CONFIGS_PER_PROJECT,
   rankCheckCostApprovalError,
 } from "@/shared/rank-tracking";
 import { resolveNextCheckAt } from "./configSchedule";
-import {
-  getIsoCountryCode,
-  resolveKeywordDataLanguage,
-  resolveMarket,
-} from "@/shared/keyword-locations";
+import { getIsoCountryCode, resolveMarket } from "@/shared/keyword-locations";
 import { getLatestResults } from "./rankTrackingResults";
 import { toRankTrackingTimestamp } from "@/server/features/rank-tracking/rankTrackingTimestamps";
-import { RankTrackingKeywordService } from "./RankTrackingKeywordService";
+import {
+  getValidatedConfig,
+  RankTrackingKeywordService,
+  requireRankCheckAccess,
+} from "./RankTrackingKeywordService";
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
-async function createConfig(input: {
+type CreateConfigInput = {
   projectId: string;
   projectMarket: { locationCode: number; languageCode: string };
   domain: string;
@@ -50,7 +49,13 @@ async function createConfig(input: {
   serpDepth: number;
   scheduleInterval?: RankTrackingConfig["scheduleInterval"];
   scheduleTime?: RankCheckScheduleTime;
-}) {
+};
+
+async function saveConfig(
+  input: CreateConfigInput & {
+    copyKeywordsFrom?: { configId: string; organizationId: string };
+  },
+) {
   const normalizedDomain = normalizeDomain(input.domain);
 
   const { locationCode, languageCode } = resolveMarket(
@@ -104,42 +109,91 @@ async function createConfig(input: {
     );
   }
 
-  if (existing) {
-    await RankTrackingRepository.updateConfig(existing.id, input.projectId, {
-      isActive: true,
-      devices: input.devices ?? "both",
-      serpDepth: input.serpDepth,
-      scheduleInterval,
-      nextCheckAt,
-      // Drop any stale skip reason from before it was archived so the
-      // re-added domain doesn't surface an outdated warning.
-      lastSkipReason: null,
-    });
+  const targetConfigId = existing?.id ?? crypto.randomUUID();
+  // Prepare and validate copied keywords before writing anything so a failure
+  // never leaves a newly created or reactivated config without its keywords.
+  const copied = input.copyKeywordsFrom
+    ? await RankTrackingKeywordService.prepareCopiedKeywords({
+        sourceConfigId: input.copyKeywordsFrom.configId,
+        targetConfigId,
+        targetLanguageCode: languageCode,
+        projectId: input.projectId,
+        organizationId: input.copyKeywordsFrom.organizationId,
+        loadExistingTargetKeywords: Boolean(existing),
+      })
+    : { rows: [], overLimit: undefined };
 
-    return getValidatedConfig(existing.id, input.projectId);
+  const settings = {
+    isActive: true,
+    devices: input.devices ?? "both",
+    serpDepth: input.serpDepth,
+    scheduleInterval,
+    nextCheckAt,
+    // Drop any stale skip reason from before it was archived so the
+    // re-added domain doesn't surface an outdated warning.
+    lastSkipReason: null,
+  };
+  if (existing) {
+    if (copied.rows.length > 0) {
+      await RankTrackingRepository.reactivateConfigWithKeywords(
+        existing.id,
+        input.projectId,
+        settings,
+        copied.rows,
+      );
+    } else {
+      await RankTrackingRepository.updateConfig(existing.id, input.projectId, {
+        ...settings,
+        reactivation: {
+          domain: normalizedDomain,
+          keywordIds: existing.keywordIds,
+        },
+      });
+    }
+
+    return {
+      config: await getValidatedConfig(existing.id, input.projectId),
+      copiedKeywords: copied.rows.length,
+      overLimit: copied.overLimit,
+    };
   }
 
-  const configId = crypto.randomUUID();
   const config: RankTrackingConfig = {
-    id: configId,
+    id: targetConfigId,
     projectId: input.projectId,
     domain: normalizedDomain,
     locationCode,
     languageCode,
     locationName,
-    devices: input.devices ?? "both",
-    serpDepth: input.serpDepth,
-    scheduleInterval,
-    nextCheckAt,
-    isActive: true,
+    ...settings,
     lastCheckedAt: null,
-    lastSkipReason: null,
     createdAt: toRankTrackingTimestamp(new Date()),
   };
 
-  await RankTrackingRepository.createConfig(config);
+  if (copied.rows.length > 0) {
+    await RankTrackingRepository.createConfigWithKeywords(config, copied.rows);
+  } else {
+    await RankTrackingRepository.createConfig(config);
+  }
 
+  return {
+    config,
+    copiedKeywords: copied.rows.length,
+    overLimit: copied.overLimit,
+  };
+}
+
+async function createConfig(input: CreateConfigInput) {
+  const { config } = await saveConfig(input);
   return config;
+}
+
+async function createConfigWithCopiedKeywords(
+  input: CreateConfigInput & {
+    copyKeywordsFrom?: { configId: string; organizationId: string };
+  },
+) {
+  return saveConfig(input);
 }
 
 async function updateConfig(
@@ -157,42 +211,33 @@ async function updateConfig(
     isActive?: boolean;
   },
 ) {
-  const { scheduleTime, ...fields } = input;
+  const { scheduleTime, locationCode, languageCode, locationName, ...fields } =
+    input;
   const updates: typeof fields & { nextCheckAt?: string | null } = {};
   const existing = await getValidatedConfig(configId, projectId);
 
-  // A location name is only valid together with its market, so re-check the
-  // resulting (name, language, country) whenever any of the three changes.
+  // Changing a tracker's market mixes history across different SERPs, so refuse
+  // it here even if a caller bypasses the locked UI. Resending the existing
+  // values unchanged is allowed so in-flight clients stay compatible.
   const marketChanged =
-    input.locationName !== undefined ||
-    input.locationCode !== undefined ||
-    input.languageCode !== undefined;
+    (locationCode !== undefined && locationCode !== existing.locationCode) ||
+    (languageCode !== undefined && languageCode !== existing.languageCode) ||
+    (locationName !== undefined && locationName !== existing.locationName);
   if (marketChanged) {
-    const locationName =
-      input.locationName === undefined
-        ? existing.locationName
-        : input.locationName;
-    if (locationName) {
-      await assertSerpLocationNameAccepted({
-        locationName,
-        languageCode: input.languageCode ?? existing.languageCode,
-        countryCode: getIsoCountryCode(
-          input.locationCode ?? existing.locationCode,
-        ),
-      });
-    }
+    throw new AppError(
+      "VALIDATION_ERROR",
+      "Location and language can't be changed on an existing tracker. Add a new location to track somewhere else.",
+    );
   }
 
   if (input.domain !== undefined)
     updates.domain = normalizeDomain(input.domain);
-  if (input.locationCode !== undefined)
-    updates.locationCode = input.locationCode;
-  if (input.languageCode !== undefined)
-    updates.languageCode = input.languageCode;
-  if (input.locationName !== undefined)
-    updates.locationName = input.locationName;
   if (input.devices !== undefined) updates.devices = input.devices;
-  if (input.serpDepth !== undefined) updates.serpDepth = input.serpDepth;
+  if (
+    input.serpDepth !== undefined &&
+    input.serpDepth !== clampSerpDepth(existing.serpDepth)
+  )
+    updates.serpDepth = input.serpDepth;
   if (input.isActive !== undefined) updates.isActive = input.isActive;
 
   const scheduleInterval = input.scheduleInterval ?? existing.scheduleInterval;
@@ -208,6 +253,7 @@ async function updateConfig(
     updates.nextCheckAt = resolveNextCheckAt(scheduleInterval, scheduleTime);
   }
 
+  if (Object.keys(updates).length === 0) return;
   await RankTrackingRepository.updateConfig(configId, projectId, updates);
 }
 
@@ -234,19 +280,20 @@ async function triggerCheck(input: {
     );
   }
 
+  let serpProvider: SerpProvider | undefined;
   if (input.maxCostCredits != null) {
-    const { costCredits } = estimateRankCheckCredits(
+    const plan = await resolveRankCheckSerpPlan(
+      config,
       keywords.map((kw) => kw.keyword),
-      config.devices,
-      config.serpDepth,
-      "live",
+      input.maxCostCredits,
     );
-    if (costCredits > input.maxCostCredits) {
+    if (plan.costCredits > input.maxCostCredits) {
       throw new AppError(
         "VALIDATION_ERROR",
-        rankCheckCostApprovalError(costCredits, input.maxCostCredits),
+        rankCheckCostApprovalError(plan.costCredits, input.maxCostCredits),
       );
     }
+    serpProvider = plan.serpProvider;
   }
 
   return beginRankCheckRun({
@@ -261,6 +308,7 @@ async function triggerCheck(input: {
     },
     keywordsTotal: input.keywordIds ? input.keywordIds.length : keywords.length,
     keywordIds: input.keywordIds,
+    serpProvider,
     maxCostCredits: input.maxCostCredits,
     trigger: "manual",
     workflowStartErrorMessage: "Failed to start rank check workflow",
@@ -311,113 +359,94 @@ async function getLatestRun(configId: string, projectId: string) {
   // this read path caused a race where the original workflow kept running
   // while a replacement was started.
   const reconciliation = await reconcileActiveRankCheckRun(run);
-  if (reconciliation) {
-    return formatRun(run, {
-      maybeStale: true,
-      staleReason: reconciliation.errorMessage,
-    });
-  }
+  if (reconciliation) return formatRun(run, reconciliation.errorMessage);
 
   return formatRun(run);
-}
-
-// ---------------------------------------------------------------------------
-// Keyword metrics (volume, difficulty, CPC)
-// ---------------------------------------------------------------------------
-
-async function refreshKeywordMetrics(
-  configId: string,
-  projectId: string,
-  billingCustomer: BillingCustomerContext,
-): Promise<{ updated: number }> {
-  const config = await getValidatedConfig(configId, projectId);
-  await requireRankCheckAccess(billingCustomer.organizationId);
-  const keywords = await RankTrackingRepository.getKeywordsForConfig(configId);
-  if (keywords.length === 0) return { updated: 0 };
-
-  const client = createDataforseoClient(billingCustomer);
-  const metrics = await fetchKeywordMetricsForList(client, {
-    // The keyword-data APIs are case-insensitive and echo keywords back
-    // lowercased, so ask in lowercase. A match-case keyword can sit next to
-    // its lowercase twin; both then map to the same metrics row and the
-    // request carries no duplicates.
-    keywords: [...new Set(keywords.map((kw) => kw.keyword.toLowerCase()))],
-    locationCode: config.locationCode,
-    // Trackers can pair any SERP language with any country; the keyword-data
-    // APIs only serve the country's own languages.
-    languageCode: resolveKeywordDataLanguage(
-      config.locationCode,
-      config.languageCode,
-    ),
-    // Local configs get volume/CPC scoped to the tracked city; national
-    // numbers can overstate local demand by orders of magnitude.
-    locationName: config.locationName ?? undefined,
-    creditFeature: "rank_tracking",
-  });
-  const byKeyword = new Map(
-    metrics.map((metric) => [metric.keyword.toLowerCase(), metric]),
-  );
-
-  const now = new Date().toISOString();
-  const updates = keywords
-    .map((kw) => {
-      const metric = byKeyword.get(kw.keyword.toLowerCase());
-      if (!metric) return null;
-      // Rank tracking only tracks volume / difficulty / CPC.
-      return {
-        id: kw.id,
-        searchVolume: metric.searchVolume,
-        keywordDifficulty: metric.keywordDifficulty,
-        cpc: metric.cpc,
-        metricsFetchedAt: now,
-      };
-    })
-    .filter((u): u is NonNullable<typeof u> => u !== null);
-
-  if (updates.length === 0) return { updated: 0 };
-  await RankTrackingRepository.updateKeywordMetrics(updates);
-  return { updated: updates.length };
 }
 
 // ---------------------------------------------------------------------------
 // MCP/browser read models and access policy
 // ---------------------------------------------------------------------------
 
-async function getConfigs(projectId: string) {
-  return RankTrackingRepository.getConfigsForProject(projectId);
+/**
+ * The project's trackers, oldest first, except that the project's own site
+ * comes first when it has a tracker: it is the one a reader expects to see.
+ */
+async function getConfigs(projectId: string, projectDomain: string | null) {
+  const [configs, running] = await Promise.all([
+    RankTrackingRepository.getConfigsForProject(projectId),
+    RankTrackingRepository.getConfigIdsWithActiveRun(projectId),
+  ]);
+  const now = Date.now();
+  const trackers = configs.map((config) => ({
+    ...config,
+    scheduledCheckQueued: isScheduledCheckQueued(
+      config,
+      running.has(config.id),
+      now,
+    ),
+  }));
+  const ownDomain = projectDomain ? bareDomain(projectDomain) : "";
+  if (!ownDomain) return trackers;
+  return sortBy(trackers, (config) => (config.domain === ownDomain ? 0 : 1));
 }
 
 async function getTracker(configId: string, projectId: string) {
   const config = await getValidatedConfig(configId, projectId);
   const results = await getLatestResults(configId, projectId);
-  return { config, results };
+  return {
+    config: { ...config, serpDepth: clampSerpDepth(config.serpDepth) },
+    results,
+  };
 }
 
-async function requireRankCheckAccess(organizationId: string) {
-  if (!(await isHostedServerAuthMode())) return;
-  if (await customerHasPaidPlan(organizationId)) return;
-  throw new AppError(
-    "PAYMENT_REQUIRED",
-    "Upgrade to the paid plan to run rank checks",
-  );
+/**
+ * Position history for one device over a tracker's last `runLimit` completed
+ * full runs, plus the keywords it currently tracks so callers can name rows.
+ */
+async function getPositionHistory(input: {
+  configId: string;
+  projectId: string;
+  /** Defaults to desktop, or mobile for a mobile-only tracker. */
+  device?: "desktop" | "mobile";
+  runLimit: number;
+}) {
+  // The project-scoped config lookup is the authorization gate for the
+  // configId-keyed reads, so it runs first.
+  const config = await getValidatedConfig(input.configId, input.projectId);
+  const device =
+    input.device ?? (config.devices === "mobile" ? "mobile" : "desktop");
+  if (config.devices !== "both" && config.devices !== device) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      `This tracker only checks ${config.devices}.`,
+    );
+  }
+  const [keywords, cells] = await Promise.all([
+    RankTrackingRepository.getKeywordsForConfig(input.configId),
+    RankTrackingRepository.getPositionMatrix(
+      input.configId,
+      device,
+      input.runLimit,
+    ),
+  ]);
+  return { config, device, keywords, cells };
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-async function getValidatedConfig(configId: string, projectId: string) {
-  const config = await RankTrackingRepository.getConfigById({
-    configId,
-    projectId,
-  });
-  if (!config) {
-    throw new AppError("NOT_FOUND", "Rank tracking config not found");
+function normalizeDomain(domain: string): string {
+  const d = bareDomain(domain);
+  if (!d) {
+    throw new AppError("INTERNAL_ERROR", "Invalid domain");
   }
-  return config;
+  return d;
 }
 
-function normalizeDomain(domain: string): string {
+/** The hostname part of a domain or URL, as trackers store it; "" if none. */
+function bareDomain(domain: string): string {
   let d = domain.trim().toLowerCase();
   // Strip protocol
   d = d.replace(/^https?:\/\//, "");
@@ -426,21 +455,14 @@ function normalizeDomain(domain: string): string {
   // Strip trailing slash
   d = d.replace(/\/+$/, "");
   // Strip www. prefix
-  d = d.replace(/^www\./, "");
-  if (!d) {
-    throw new AppError("INTERNAL_ERROR", "Invalid domain");
-  }
-  return d;
+  return d.replace(/^www\./, "");
 }
 
 type RunRow = NonNullable<
   Awaited<ReturnType<typeof RankTrackingRepository.getLatestRunForConfig>>
 >;
 
-function formatRun(
-  run: RunRow,
-  stale?: { maybeStale: boolean; staleReason: string },
-) {
+function formatRun(run: RunRow, staleReason?: string) {
   return {
     id: run.id,
     status: run.status,
@@ -450,13 +472,15 @@ function formatRun(
     errorMessage: run.errorMessage,
     startedAt: run.startedAt,
     completedAt: run.completedAt,
-    maybeStale: stale?.maybeStale ?? false,
-    staleReason: stale?.staleReason ?? null,
+    isDelayed: isRankCheckDelayed(run),
+    maybeStale: staleReason !== undefined,
+    staleReason: staleReason ?? null,
   };
 }
 
 export const RankTrackingService = {
   createConfig,
+  createConfigWithCopiedKeywords,
   updateConfig,
   addKeywords: RankTrackingKeywordService.addKeywords,
   removeKeywords: RankTrackingKeywordService.removeKeywords,
@@ -464,8 +488,9 @@ export const RankTrackingService = {
   triggerAutoCheck,
   getLatestRun,
   estimateCost: RankTrackingKeywordService.estimateCost,
-  refreshKeywordMetrics,
+  refreshKeywordMetrics: RankTrackingKeywordService.refreshKeywordMetrics,
   getConfigs,
   getTracker,
+  getPositionHistory,
   requireRankCheckAccess,
 };

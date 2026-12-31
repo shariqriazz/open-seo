@@ -3,11 +3,20 @@ import { waitUntil } from "cloudflare:workers";
 import { RankTrackingRepository } from "@/server/features/rank-tracking/repositories/RankTrackingRepository";
 import { RankTrackingService } from "@/server/features/rank-tracking/services/RankTrackingService";
 import { RankTrackingKeywordService } from "@/server/features/rank-tracking/services/RankTrackingKeywordService";
-import { getLatestResults } from "@/server/features/rank-tracking/services/rankTrackingResults";
-import { AppError, asAppError } from "@/server/lib/errors";
+import {
+  getLatestResults,
+  requireConfig,
+  loadRankConfigTrend,
+} from "@/server/features/rank-tracking/services/rankTrackingResults";
+import { asAppError } from "@/server/lib/errors";
+import { FeatureFlag, isFeatureFlagOn } from "@/server/lib/featureFlags";
 import { captureServerEvent } from "@/server/lib/posthog";
 import { markOnboardingMilestone } from "@/server/email/onboarding-drip";
-import { requireProjectContext } from "@/serverFunctions/middleware";
+import {
+  requireAuthenticatedRead,
+  requireProjectContext,
+  requireProjectRead,
+} from "@/serverFunctions/middleware";
 import {
   getConfigsSchema,
   createConfigSchema,
@@ -16,6 +25,7 @@ import {
   getLatestResultsSchema,
   getLatestRunSchema,
   estimateCostSchema,
+  previewRankCostSchema,
   addKeywordsSchema,
   removeKeywordsSchema,
   setKeywordsPinnedSchema,
@@ -31,53 +41,42 @@ export interface RankKeywordHistoryPoint {
   position: number | null;
 }
 
-interface RankConfigTrendPoint {
-  runId: string;
-  checkedAt: string;
-  top3: number;
-  top4to10: number;
-  top11to20: number;
-  notRanking: number;
-  notChecked: number;
-}
-
 export interface RankPositionMatrixCell {
   runId: string;
   checkedAt: string;
   trackingKeywordId: string;
   position: number | null;
-}
-
-async function requireConfig(configId: string, projectId: string) {
-  const config = await RankTrackingRepository.getConfigById({
-    configId,
-    projectId,
-  });
-  if (!config) {
-    throw new AppError("INTERNAL_ERROR", "Rank tracking config not found");
-  }
-  return config;
+  /** False when the keyword was tracked but this run got no result for it. */
+  checked: boolean;
 }
 
 export const getRankTrackingConfigs = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getConfigsSchema)
   .handler(async ({ context }) => {
     return RankTrackingRepository.getConfigsForProject(context.projectId);
   });
 
 export const getRankTrackingConfigSummaries = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getConfigsSchema)
   .handler(async ({ context }) => {
     return RankTrackingRepository.getConfigSummaries(context.projectId);
   });
 
+export const getScheduledRankChecksPaused = createServerFn({ method: "POST" })
+  .middleware(requireAuthenticatedRead)
+  .handler(() => isFeatureFlagOn(FeatureFlag.PauseScheduledRankChecks));
+
 export const createRankTrackingConfig = createServerFn({ method: "POST" })
   .middleware(requireProjectContext)
   .validator(createConfigSchema)
   .handler(async ({ data, context }) => {
-    const result = await RankTrackingService.createConfig({
+    const {
+      config: result,
+      copiedKeywords,
+      overLimit,
+    } = await RankTrackingService.createConfigWithCopiedKeywords({
       projectId: context.projectId,
       projectMarket: context.project,
       domain: data.domain,
@@ -88,15 +87,33 @@ export const createRankTrackingConfig = createServerFn({ method: "POST" })
       serpDepth: data.serpDepth,
       scheduleInterval: data.scheduleInterval,
       scheduleTime: data.scheduleTime,
+      copyKeywordsFrom: data.copyKeywordsFromConfigId
+        ? {
+            configId: data.copyKeywordsFromConfigId,
+            organizationId: context.organizationId,
+          }
+        : undefined,
     });
 
-    // Re-adding an archived domain keeps its keywords, and the keyword step
-    // then adds nothing new — so this is the only place its check can start.
-    await runAutoCheck({
+    // Re-adding an archived domain or copying keywords from another location
+    // leaves the keyword step with nothing new to add, so start its check here.
+    const autoCheck = await runAutoCheck({
       configId: result.id,
       projectId: context.projectId,
       billingCustomer: context,
     });
+
+    if (copiedKeywords > 0) {
+      try {
+        await RankTrackingService.refreshKeywordMetrics(
+          result.id,
+          context.projectId,
+          context,
+        );
+      } catch (err) {
+        logAutoActionFailure("auto-metrics-refresh", err);
+      }
+    }
 
     await markOnboardingMilestone(context, "rankTrackingSetUp");
     waitUntil(
@@ -112,7 +129,13 @@ export const createRankTrackingConfig = createServerFn({ method: "POST" })
       }),
     );
 
-    return result;
+    return {
+      ...result,
+      copiedKeywords,
+      overLimit,
+      checkScheduledSoon:
+        autoCheck?.ok === false && autoCheck.reason === "scheduled_soon",
+    };
   });
 
 export const updateRankTrackingConfig = createServerFn({ method: "POST" })
@@ -142,6 +165,7 @@ export const triggerRankCheck = createServerFn({ method: "POST" })
       projectId: context.projectId,
       billingCustomer: context,
       keywordIds: data.keywordIds,
+      maxCostCredits: data.maxCostCredits,
     });
 
     if (result.ok) {
@@ -163,7 +187,7 @@ export const triggerRankCheck = createServerFn({ method: "POST" })
   });
 
 export const getLatestRankResults = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getLatestResultsSchema)
   .handler(async ({ data, context }) => {
     return getLatestResults(
@@ -174,17 +198,31 @@ export const getLatestRankResults = createServerFn({ method: "POST" })
   });
 
 export const getLatestRankRun = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getLatestRunSchema)
   .handler(async ({ data, context }) => {
     return RankTrackingService.getLatestRun(data.configId, context.projectId);
   });
 
+export const previewRankCheckCost = createServerFn({ method: "POST" })
+  .middleware(requireProjectContext)
+  .validator(previewRankCostSchema)
+  .handler(({ data, context }) =>
+    RankTrackingKeywordService.previewCost({
+      ...data,
+      projectId: context.projectId,
+    }),
+  );
+
 export const estimateRankCheckCost = createServerFn({ method: "POST" })
   .middleware(requireProjectContext)
   .validator(estimateCostSchema)
   .handler(async ({ data, context }) => {
-    return RankTrackingService.estimateCost(data.configId, context.projectId);
+    return RankTrackingService.estimateCost(
+      data.configId,
+      context.projectId,
+      context.organizationId,
+    );
   });
 
 function logAutoActionFailure(action: string, err: unknown) {
@@ -218,8 +256,11 @@ export const addTrackingKeywords = createServerFn({ method: "POST" })
   .validator(addKeywordsSchema)
   .handler(async ({ data, context }) => {
     const result = await RankTrackingService.addKeywords(
-      data.configId,
-      context.projectId,
+      {
+        configId: data.configId,
+        projectId: context.projectId,
+        organizationId: context.organizationId,
+      },
       data.keywords,
       { kind: "direct_user_action" },
       data.matchCase,
@@ -306,7 +347,7 @@ export const refreshTrackingKeywordMetrics = createServerFn({ method: "POST" })
   });
 
 export const getRankKeywordHistory = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getKeywordHistorySchema)
   .handler(async ({ data, context }): Promise<RankKeywordHistoryPoint[]> => {
     await requireConfig(data.configId, context.projectId);
@@ -318,38 +359,14 @@ export const getRankKeywordHistory = createServerFn({ method: "POST" })
   });
 
 export const getRankConfigTrend = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getConfigTrendSchema)
-  .handler(async ({ data, context }): Promise<RankConfigTrendPoint[]> => {
-    await requireConfig(data.configId, context.projectId);
-    const rows = await RankTrackingRepository.getConfigTrend(
-      data.configId,
-      data.device,
-      data.sinceDays,
-    );
-    // SQLite sum()/count() can return strings; coerce and derive "not ranking"
-    // (position > 20 or null) as the remainder of the checked keywords, and
-    // "not checked" (the check failed, so no row) as the remainder of the
-    // run's keywords, so the buckets cover every tracked keyword.
-    return rows.map((row) => {
-      const top3 = Number(row.top3) || 0;
-      const top4to10 = Number(row.top4to10) || 0;
-      const top11to20 = Number(row.top11to20) || 0;
-      const total = Number(row.total) || 0;
-      return {
-        runId: row.runId,
-        checkedAt: row.checkedAt,
-        top3,
-        top4to10,
-        top11to20,
-        notRanking: Math.max(0, total - top3 - top4to10 - top11to20),
-        notChecked: Math.max(0, row.keywordsTotal - total),
-      };
-    });
-  });
+  .handler(({ data, context }) =>
+    loadRankConfigTrend({ ...data, projectId: context.projectId }),
+  );
 
 export const getRankPositionMatrix = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getPositionMatrixSchema)
   .handler(async ({ data, context }): Promise<RankPositionMatrixCell[]> => {
     await requireConfig(data.configId, context.projectId);

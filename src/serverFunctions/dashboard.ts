@@ -3,16 +3,18 @@ import { AppError } from "@/server/lib/errors";
 import { createServerFn } from "@tanstack/react-start";
 import { ActivationRepository } from "@/server/features/activation/repositories/ActivationRepository";
 import { DashboardService } from "@/server/features/dashboard/services/DashboardService";
-import { requireProjectContext } from "@/serverFunctions/middleware";
+import {
+  requireProjectContext,
+  requireProjectRead,
+} from "@/serverFunctions/middleware";
 import {
   dashboardProjectInputSchema,
   dashboardBacklinksInputSchema,
-  dashboardStepClickSchema,
   dashboardStepDismissalSchema,
 } from "@/types/schemas/dashboard";
 
 export const getDashboardActivation = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(dashboardProjectInputSchema)
   .handler(({ context }) =>
     DashboardService.getActivation({
@@ -24,7 +26,7 @@ export const getDashboardActivation = createServerFn({ method: "POST" })
   );
 
 export const getDashboardOverview = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(dashboardProjectInputSchema)
   .handler(({ context }) =>
     DashboardService.getOverview({
@@ -33,40 +35,48 @@ export const getDashboardOverview = createServerFn({ method: "POST" })
     }),
   );
 
-export const markDashboardStepClicked = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
-  .validator(dashboardStepClickSchema)
-  .handler(async ({ context, data }) => {
-    await ActivationRepository.markStepClicked(context.projectId, data.step);
-    return { ok: true as const };
-  });
-
-// Hides only the optional GA4 pitch on this project's dashboard. The
-// integration remains available in Project Settings and a later connection
+// Hides only the optional analytics pitch on this project's dashboard. The
+// providers remain available in Project Settings and a later connection
 // makes the dashboard card visible again.
-export const dismissDashboardGa4Card = createServerFn({ method: "POST" })
+export const dismissDashboardAnalyticsCard = createServerFn({ method: "POST" })
   .middleware(requireProjectContext)
   .validator(dashboardProjectInputSchema)
   .handler(async ({ context }) => {
-    await ActivationRepository.markGa4CardDismissed(context.projectId);
+    await ActivationRepository.markAnalyticsCardDismissed(context.projectId);
     return { ok: true as const };
   });
 
+// Hides only the agent card, for this person on every project in the
+// workspace. The checklist's agent step stays.
+export const dismissDashboardAgentCard = createServerFn({ method: "POST" })
+  .middleware(requireProjectContext)
+  .validator(dashboardProjectInputSchema)
+  .handler(async ({ context }) => {
+    await ActivationRepository.dismissAgentCard(
+      context.userId,
+      context.projectId,
+    );
+    return { ok: true as const };
+  });
+
+// Skips or restores a setup step for this person on every project in the
+// workspace.
 export const setDashboardStepDismissed = createServerFn({ method: "POST" })
   .middleware(requireProjectContext)
   .validator(dashboardStepDismissalSchema)
   .handler(async ({ context, data }) => {
-    await DashboardService.setStepDismissed(
-      context.userId,
-      context.projectId,
-      data.step,
-      data.dismissed,
-    );
+    await DashboardService.setStepDismissed({
+      userId: context.userId,
+      organizationId: context.organizationId,
+      projectId: context.projectId,
+      step: data.step,
+      dismissed: data.dismissed,
+    });
     return { ok: true };
   });
 
 export const getDashboardKeywords = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(dashboardProjectInputSchema)
   .handler(({ context }) =>
     DashboardSiteService.getKeywords(context.projectId, context.organizationId),
@@ -86,7 +96,7 @@ export const getDashboardBacklinks = createServerFn({ method: "POST" })
     );
   });
 export const getDashboardEmergingQueries = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(dashboardProjectInputSchema)
   .handler(({ context }) =>
     DashboardSiteService.getEmergingQueries(

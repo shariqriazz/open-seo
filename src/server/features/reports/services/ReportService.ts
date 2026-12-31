@@ -1,7 +1,10 @@
+import { parseReportGrids } from "@/server/features/reports/reportGridData";
 import { ReportRepository } from "@/server/features/reports/repositories/ReportRepository";
 import { sharesEnabled } from "@/server/features/reports/shareAccess";
 import { AppError } from "@/server/lib/errors";
+import { CHATGPT_CLIENT_LABEL } from "@/server/mcp/client-label";
 import { captureServerEvent } from "@/server/lib/posthog";
+import { runAfterResponse } from "@/server/lib/background";
 import { formatCount } from "@/shared/format";
 import { mintShareToken } from "@/shared/report-share";
 import {
@@ -14,7 +17,7 @@ import {
 } from "@/types/schemas/reports";
 
 // Reports: the HTML documents agents write for a project. Every caller (server
-// function, MCP tool, SAM) comes through here, so the caps and the refusal copy
+// function or MCP tool) comes through here, so the caps and the refusal copy
 // exist once. Authorization is NOT done here — the caller has already
 // authorized `projectId` (ensureUserMiddleware for server functions,
 // withMcpProjectAuth for MCP tools) and every query is scoped to it.
@@ -30,6 +33,12 @@ const mb = (bytes: number) =>
 
 const htmlBytes = (html: string) => new TextEncoder().encode(html).length;
 
+// Every report in the current format opens with a verdict (see
+// report-format.md), templated ones included, so a page without one was
+// written from an out-of-date skill copy.
+const hasVerdict = (html: string) =>
+  /class\s*=\s*["'][^"']*\bverdict\b/i.test(html);
+
 type SaveReportParams = {
   projectId: string;
   /** The project's organization, for the workspace-wide storage ceiling. */
@@ -41,7 +50,11 @@ type SaveReportParams = {
   skill?: string;
   /** Validated against the project by the caller, not here. */
   templateId?: string;
-  /** Client label, stamped by the server. Never taken from the model. */
+  guidance?: string;
+  /**
+   * This call's client label, stamped by the server and never taken from the
+   * model. Stored only when the report is created.
+   */
   createdBy: string;
   /** From the authenticated context, and nowhere else. */
   createdByUserId: string;
@@ -57,6 +70,8 @@ async function saveReport(params: SaveReportParams): Promise<{
   title: string;
   created: boolean;
   htmlBytes: number;
+  currentFormat: boolean;
+  skillsOutdated: boolean;
 }> {
   const { projectId, title, summary, html } = params;
 
@@ -89,6 +104,13 @@ async function saveReport(params: SaveReportParams): Promise<{
     throw new AppError(
       "VALIDATION_ERROR",
       "The HTML has no closing </html>; the model stopped early. On Codex, escape backticks and ${.",
+    );
+  }
+
+  if (parseReportGrids(html)?.html !== html) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      "Use valid JSON in rank grids. Replace each < in the serialized JSON with \\u003c before saving.",
     );
   }
 
@@ -144,10 +166,16 @@ async function saveReport(params: SaveReportParams): Promise<{
     );
   }
 
+  const currentFormat = hasVerdict(html);
+  // ChatGPT's skills update only when OpenSEO publishes a new plugin version,
+  // so its users have nothing to update and are not told to.
+  const skillsOutdated =
+    !currentFormat && params.createdBy !== CHATGPT_CLIENT_LABEL;
   if (existing) {
     await ReportRepository.updateReportContent({
       reportId: existing.id,
       projectId,
+      expectedShareToken: existing.shareToken,
       title,
       summary,
       html,
@@ -158,12 +186,15 @@ async function saveReport(params: SaveReportParams): Promise<{
       // Same rule for the template the report was written from.
       templateId: params.templateId ?? existing.templateId,
       sizeBytes,
+      skillsOutdated,
     });
     return {
       reportId: existing.id,
       title,
       created: false,
       htmlBytes: sizeBytes,
+      currentFormat,
+      skillsOutdated,
     };
   }
 
@@ -176,11 +207,20 @@ async function saveReport(params: SaveReportParams): Promise<{
     html,
     skill: params.skill ?? null,
     templateId: params.templateId ?? null,
+    guidance: params.guidance,
     createdBy: params.createdBy,
     createdByUserId: params.createdByUserId,
     sizeBytes,
+    skillsOutdated,
   });
-  return { reportId: id, title, created: true, htmlBytes: sizeBytes };
+  return {
+    reportId: id,
+    title,
+    created: true,
+    htmlBytes: sizeBytes,
+    currentFormat,
+    skillsOutdated,
+  };
 }
 
 /** Metadata only, newest update first. `remaining` is the room left under the cap. */
@@ -271,17 +311,19 @@ async function shareReport(params: ShareParams): Promise<ReportMetadata> {
   // Another publisher may have won after our read. Return its stored token,
   // and emit the shared event only for the request that created it.
   if (!created) return getReport(params.projectId, params.reportId);
-  await captureServerEvent({
-    distinctId: params.userId,
-    event: "report:shared",
-    organizationId: params.organizationId,
-    properties: {
-      project_id: params.projectId,
-      report_id: params.reportId,
-      skill: report.skill,
-      source: params.source ?? "app",
-    },
-  });
+  await runAfterResponse(
+    captureServerEvent({
+      distinctId: params.userId,
+      event: "report:shared",
+      organizationId: params.organizationId,
+      properties: {
+        project_id: params.projectId,
+        report_id: params.reportId,
+        skill: report.skill,
+        source: params.source ?? "app",
+      },
+    }),
+  );
   return { ...report, shareToken, sharedAt };
 }
 
@@ -291,17 +333,19 @@ async function unshareReport(params: ShareParams): Promise<ReportMetadata> {
   if (!report.shareToken) return report;
 
   await ReportRepository.setShareToken(params.projectId, params.reportId, null);
-  await captureServerEvent({
-    distinctId: params.userId,
-    event: "report:unshared",
-    organizationId: params.organizationId,
-    properties: {
-      project_id: params.projectId,
-      report_id: params.reportId,
-      skill: report.skill,
-      source: params.source ?? "app",
-    },
-  });
+  await runAfterResponse(
+    captureServerEvent({
+      distinctId: params.userId,
+      event: "report:unshared",
+      organizationId: params.organizationId,
+      properties: {
+        project_id: params.projectId,
+        report_id: params.reportId,
+        skill: report.skill,
+        source: params.source ?? "app",
+      },
+    }),
+  );
   return { ...report, shareToken: null, sharedAt: null };
 }
 
@@ -316,8 +360,10 @@ function notFound(reportId: string) {
 }
 
 export const ReportService = {
+  getSetup: ReportRepository.getSetup,
   saveReport,
   listReports,
+  listReportHistory: ReportRepository.listReportHistory,
   getReport,
   getReportWithHtml,
   deleteReport,

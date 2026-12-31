@@ -1,12 +1,11 @@
+import { useReadOnly } from "@/client/features/team/readOnly";
+import { Tool } from "@/client/navigation/items";
+import { ToolPageHead } from "@/client/navigation/ToolPageHead";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { MessageSquare, Play, Plus, Settings2 } from "lucide-react";
+import { SlidersHorizontalIcon } from "@phosphor-icons/react";
 import { toast } from "sonner";
-import { EmptyState } from "@/client/components/EmptyState";
-import { SkeletonPageContent } from "@/client/components/SkeletonPresets";
-import { PageHeader } from "@/client/components/PageHeader";
-import { Badge } from "@/client/components/ui/badge";
-import { Button } from "@/client/components/ui/button";
+import { PageFrame, Panel } from "@/client/components/optic";
 import { projectsQueryOptions } from "@/client/features/projects/projectQueries";
 import {
   saveAiVisibilityTracker,
@@ -14,34 +13,43 @@ import {
 } from "@/serverFunctions/ai-visibility";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import {
+  aiBrandLabel,
   type AiPrompt,
   type AiRun,
   type AiTrackerState,
 } from "@/shared/ai-visibility";
 import type { AiTrackerPatch } from "@/types/schemas/ai-visibility";
-import { PromptList } from "./PromptList";
-import { CompetitorsTab } from "./CompetitorsTab";
-import { CitationsTab } from "./CitationsTab";
-import {
-  PromptTrackingTabs,
-  type PromptTrackingTab,
-} from "./PromptTrackingTabs";
+import type { ProjectMarket } from "@/client/features/projects/types";
+import { DEFAULT_LOCATION_CODE } from "@/shared/keyword-locations";
+import { CompetitorsView } from "./CompetitorsView";
+import { CitationsView } from "./CitationsView";
+import { PromptsView } from "./PromptsView";
+import { ViewSwitch, type PromptTrackingTab } from "./PromptTrackingTabs";
 import { TrackerEditor, TrackerEditorMode } from "./TrackerEditor";
 import { prefetchRunNowCost, TrackingCostReview } from "./TrackingCostReview";
-import { VisibilityTrend } from "./VisibilityTrend";
-import { RunStatusLine } from "./RunStatusLine";
+import { shareOfVoice } from "@/shared/ai-visibility-results";
+import { TrackingOverview } from "./TrackingOverview";
+import { VisibilityExport } from "./VisibilityExport";
+import {
+  DESCRIPTION,
+  TrackingStart,
+  NoAnswers,
+  RunNotices,
+  RunNowAction,
+  StatusLine,
+  TrackingSkeleton,
+} from "./TrackingParts";
 import { TrackingScheduleSummary } from "./TrackingScheduleSummary";
 import { PromptEditor, TrackerPatchReview } from "./TrackerPatchReview";
 import {
-  AiQueryError,
+  AiLoadFailed,
+  aiRunResultsQueryOptions,
+  aiTrendQueryOptions,
   aiVisibilityKey,
+  isRunPending,
   useAiRunProgress,
   useAiVisibilityTracker,
 } from "./shared";
-import type { ProjectMarket } from "@/client/features/projects/types";
-import { DEFAULT_LOCATION_CODE } from "@/shared/keyword-locations";
-import { scheduleLabel } from "@/shared/rank-tracking";
-import { InsufficientCreditsError } from "@/client/features/billing/InsufficientCreditsError";
 
 export function PromptTrackingPage({
   projectId,
@@ -53,27 +61,26 @@ export function PromptTrackingPage({
   const query = useAiVisibilityTracker(projectId);
   const projects = useQuery(projectsQueryOptions());
   const project = projects.data?.find((item) => item.id === projectId);
-  if (query.isPending) return <SkeletonPageContent />;
-  if (query.isError)
-    return (
-      <AiQueryError
-        error={query.error}
-        retry={() => {
-          void query.refetch();
-        }}
-      />
-    );
   // Brand details always come from the shared project.
-  if (projects.isPending) return <SkeletonPageContent />;
-  if (projects.isError)
+  const failed = query.isError ? query : projects.isError ? projects : null;
+  if (failed)
     return (
-      <AiQueryError
-        error={projects.error}
-        retry={() => {
-          void projects.refetch();
-        }}
-      />
+      <PageFrame
+        head={
+          <ToolPageHead tool={Tool.AiVisibility} description={DESCRIPTION} />
+        }
+      >
+        <Panel>
+          <AiLoadFailed
+            title="Prompt Tracking didn't load"
+            error={failed.error}
+            retry={() => void failed.refetch()}
+            retrying={failed.isFetching}
+          />
+        </Panel>
+      </PageFrame>
     );
+  if (!query.data || projects.isPending) return <TrackingSkeleton />;
   return (
     <PromptTrackingContent
       projectId={projectId}
@@ -98,6 +105,7 @@ function PromptTrackingContent({
   state: AiTrackerState;
   defaultMarket: ProjectMarket;
 }) {
+  const readOnly = useReadOnly();
   const queryClient = useQueryClient();
   const [editorMode, setEditorMode] = useState<TrackerEditorMode | null>(null);
   const [managingTracking, setManagingTracking] = useState(false);
@@ -105,8 +113,16 @@ function PromptTrackingContent({
   const [costMode, setCostMode] = useState<"check" | "schedule" | null>(null);
   const [editingPrompt, setEditingPrompt] = useState<AiPrompt | null>(null);
   const [change, setChange] = useState<AiTrackerPatch | null>(null);
-  const currentRun = selectedRun ?? state.recentRuns[0] ?? null;
+  // A run started here shows at once, before the tracker refetch lists it.
+  // Once listed, the newest run wins, so a later scheduled run takes over.
+  const currentRun =
+    (selectedRun && !state.recentRuns.some((run) => run.id === selectedRun.id)
+      ? selectedRun
+      : state.recentRuns[0]) ?? null;
   const progress = useAiRunProgress(projectId, currentRun);
+  const results = useQuery(aiRunResultsQueryOptions(projectId, currentRun?.id));
+  const metricsRunId = state.previousMetricsRunId ?? currentRun?.id;
+  const metrics = useQuery(aiRunResultsQueryOptions(projectId, metricsRunId));
   const tracker = state.tracker;
   const ownBrand = state.brands.find((brand) => brand.own);
   const activePrompts = state.prompts.filter(
@@ -141,14 +157,22 @@ function PromptTrackingContent({
     onSuccess: (result) => saved(result.state),
     onError: (error) => toast.error(getStandardErrorMessage(error)),
   });
-  const busy =
-    progress.run?.status === "running" || progress.run?.status === "queued";
+  const liveRun = progress.run;
+  const busy = isRunPending(liveRun);
   // Price Run now on load and again when the active prompts or engines
   // change, so the dialog opens on the current price.
   const engines = state.engines.join();
   useEffect(() => {
-    if (tracker) prefetchRunNowCost(queryClient, projectId, tracker);
-  }, [queryClient, projectId, tracker, activePrompts.length, engines]);
+    if (!readOnly && tracker)
+      prefetchRunNowCost(queryClient, projectId, tracker);
+  }, [
+    readOnly,
+    queryClient,
+    projectId,
+    tracker,
+    activePrompts.length,
+    engines,
+  ]);
   const schedule = tracker && (
     <TrackingScheduleSummary
       tracker={tracker}
@@ -167,87 +191,96 @@ function PromptTrackingContent({
     />
   );
 
+  const share = metrics.isLoading
+    ? undefined
+    : shareOfVoice(metrics.data, state);
+  const views = (
+    <ViewSwitch
+      projectId={projectId}
+      tab={tab}
+      counts={{
+        prompts: state.prompts.filter((prompt) => !prompt.archived).length,
+        competitors: state.brands.filter((brand) => !brand.own).length,
+      }}
+    />
+  );
+
   return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Prompt Tracking"
-        description="Track the prompts your customers use with AI. Inspect where your business is mentioned or cited."
-      />
-      {!state.configured ? (
-        <EmptyState
-          variant="card"
-          icon={MessageSquare}
-          title="Start with the prompts that matter to your business"
-          description="Add a topic and its prompts using your saved project settings."
-          action={
-            <Button onClick={() => setEditorMode(TrackerEditorMode.Prompts)}>
-              <Plus />
-              Add prompts
-            </Button>
-          }
-        />
-      ) : (
-        <>
-          {progress.error && <AiQueryError error={progress.error} />}
-          {/* One card, like rank tracking: tracker header, trend, then tabs. */}
-          <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm">
-            <div className="space-y-3 px-4 pt-4 pb-3">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-lg font-semibold">{ownBrand?.name}</h2>
-                    <Badge variant={tracker?.enabled ? "success" : "secondary"}>
-                      {tracker?.enabled
-                        ? `${scheduleLabel(tracker.scheduleInterval)} tracking`
-                        : "Paused"}
-                    </Badge>
-                  </div>
-                </div>
-                {/* Next to the schedule badge, like Configure in rank tracking. */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
+    <>
+      <PageFrame
+        head={
+          <ToolPageHead
+            tool={Tool.AiVisibility}
+            description={
+              state.configured ? (
+                <StatusLine run={liveRun} tracker={tracker} />
+              ) : (
+                DESCRIPTION
+              )
+            }
+            actions={
+              !readOnly && state.configured ? (
+                <>
+                  <button
+                    type="button"
+                    className="o-btn o-btn-quiet"
                     onClick={() => setEditorMode(TrackerEditorMode.Settings)}
                   >
-                    <Settings2 />
+                    <SlidersHorizontalIcon aria-hidden />
                     Tracking settings
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
+                  </button>
+                  <RunNowAction
+                    run={liveRun}
                     disabled={
-                      !state.providerConfigured ||
-                      activePrompts.length === 0 ||
-                      busy
+                      !state.providerConfigured || activePrompts.length === 0
                     }
-                    onClick={() => setCostMode("check")}
-                  >
-                    <Play />
-                    Run now
-                  </Button>
-                </div>
-              </div>
-              <RunStatusLine run={progress.run} tracker={tracker} />
-              {tracker?.lastSkipReason === "INSUFFICIENT_CREDITS" ? (
-                <InsufficientCreditsError variant="inline" />
-              ) : (
-                tracker?.lastSkipReason && (
-                  <p className="text-xs text-warning">
-                    Most recent scheduling notice: {tracker.lastSkipReason}
-                  </p>
-                )
-              )}
-            </div>
-            <VisibilityTrend projectId={projectId} collecting={busy} />
-            <PromptTrackingTabs projectId={projectId} tab={tab} />
+                    onRun={() => setCostMode("check")}
+                  />
+                </>
+              ) : null
+            }
+          />
+        }
+      >
+        {!state.configured ? (
+          <TrackingStart
+            onAdd={() => setEditorMode(TrackerEditorMode.Prompts)}
+          />
+        ) : (
+          <>
+            <RunNotices
+              run={liveRun}
+              error={progress.error}
+              skipReason={busy ? null : (tracker?.lastSkipReason ?? null)}
+            />
+            {!liveRun && !tracker?.lastSkipReason && (
+              <NoAnswers state={state} count={activePrompts.length} />
+            )}
+            {liveRun && (
+              <TrackingOverview
+                trendOptions={(days) => aiTrendQueryOptions(projectId, days)}
+                brand={ownBrand ? aiBrandLabel(ownBrand) : "Your brand"}
+                collecting={busy}
+                share={share}
+                renderExport={(trend) => (
+                  <VisibilityExport
+                    projectId={projectId}
+                    brand={ownBrand}
+                    trend={trend}
+                  />
+                )}
+              />
+            )}
             {tab === "prompts" && (
-              <PromptList
+              <PromptsView
                 key={currentRun?.id ?? "new"}
                 projectId={projectId}
                 state={state}
                 currentRun={currentRun}
+                results={results}
+                metrics={metrics}
                 collecting={busy}
+                views={views}
                 onSetup={() => setEditorMode(TrackerEditorMode.Prompts)}
                 onEdit={setEditingPrompt}
                 onReduce={(patch) => reduceTracking.mutate(patch)}
@@ -256,25 +289,31 @@ function PromptTrackingContent({
               />
             )}
             {tab === "competitors" && (
-              <CompetitorsTab
+              <CompetitorsView
                 projectId={projectId}
                 state={state}
-                runId={currentRun?.id}
+                runId={metricsRunId}
+                rows={metrics.data}
+                loading={metrics.isLoading}
+                error={metrics.error}
+                retry={() => void metrics.refetch()}
                 collecting={busy}
+                views={views}
               />
             )}
             {tab === "citations" && (
-              <CitationsTab
-                key={currentRun?.id ?? "new"}
+              <CitationsView
+                key={metricsRunId ?? "new"}
                 projectId={projectId}
                 state={state}
-                runId={currentRun?.id}
+                runId={metricsRunId}
                 collecting={busy}
+                views={views}
               />
             )}
-          </div>
-        </>
-      )}
+          </>
+        )}
+      </PageFrame>
       {editorMode && (
         <TrackerEditor
           projectId={projectId}
@@ -346,6 +385,6 @@ function PromptTrackingContent({
           onSaved={saved}
         />
       )}
-    </div>
+    </>
   );
 }

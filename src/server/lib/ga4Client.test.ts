@@ -119,6 +119,98 @@ describe("ga4Client admin API", () => {
     },
   );
 
+  it("reads measurement settings when Google omits fields at their default value", async () => {
+    mocks.fetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          dataStreams: [
+            { name: "properties/11/dataStreams/22", type: "WEB_DATA_STREAM" },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({}))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          keyEvents: [
+            { eventName: "purchase", defaultValue: { currencyCode: "USD" } },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          customDimensions: [{ parameterName: "plan", scope: "EVENT" }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ customMetrics: [{ parameterName: "credits" }] }),
+      );
+    const client = createGa4AdminClient({
+      userId: "u1",
+      ga4AccountId: "google-sub-a",
+    });
+
+    await expect(client.listDataStreams("properties/11")).resolves.toEqual([
+      {
+        name: "properties/11/dataStreams/22",
+        type: "WEB_DATA_STREAM",
+        displayName: "",
+      },
+    ]);
+    await expect(
+      client.getEnhancedMeasurementSettings("properties/11/dataStreams/22"),
+    ).resolves.toMatchObject({
+      streamEnabled: false,
+      siteSearchEnabled: false,
+    });
+    await expect(client.listKeyEvents("properties/11")).resolves.toEqual([
+      {
+        eventName: "purchase",
+        countingMethod: "COUNTING_METHOD_UNSPECIFIED",
+        defaultValue: { numericValue: 0, currencyCode: "USD" },
+      },
+    ]);
+    await expect(
+      client.listCustomDimensions("properties/11"),
+    ).resolves.toMatchObject([
+      { displayName: "", scope: "EVENT", disallowAdsPersonalization: false },
+    ]);
+    await expect(client.listCustomMetrics("properties/11")).resolves.toEqual([
+      {
+        parameterName: "credits",
+        displayName: "",
+        description: "",
+        measurementUnit: "MEASUREMENT_UNIT_UNSPECIFIED",
+        scope: "METRIC_SCOPE_UNSPECIFIED",
+        restrictedMetricType: [],
+      },
+    ]);
+  });
+
+  it("logs which field of a mismatched response failed, without its value", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.fetch.mockResolvedValueOnce(
+      jsonResponse({
+        keyEvents: [{ eventName: "purchase", custom: "secret" }],
+      }),
+    );
+
+    await expect(
+      createGa4AdminClient({
+        userId: "u1",
+        ga4AccountId: "google-sub-a",
+      }).listKeyEvents("properties/11"),
+    ).rejects.toBeInstanceOf(Ga4MalformedResponseError);
+
+    expect(warn).toHaveBeenCalledWith(
+      "ga4.admin-malformed-response",
+      expect.objectContaining({
+        resource: "keyEvents",
+        issues: [expect.objectContaining({ path: "keyEvents.0.custom" })],
+      }),
+    );
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/secret|purchase/);
+  });
+
   it("throws a token error when no access token can be minted", async () => {
     mocks.getAccessToken.mockRejectedValue(new Error("revoked"));
     await expect(
@@ -127,6 +219,18 @@ describe("ga4Client admin API", () => {
         ga4AccountId: "google-sub-a",
       }).listProperties(),
     ).rejects.toBeInstanceOf(Ga4TokenError);
+  });
+
+  it("reports a token endpoint timeout as an outage, not a revoked grant", async () => {
+    mocks.getAccessToken.mockRejectedValue(
+      new DOMException("timed out", "TimeoutError"),
+    );
+    await expect(
+      createGa4AdminClient({
+        userId: "u1",
+        ga4AccountId: "google-sub-a",
+      }).listProperties(),
+    ).rejects.toBeInstanceOf(Ga4AdminApiError);
   });
 });
 
@@ -147,7 +251,10 @@ describe("ga4Client data API", () => {
     vi.stubGlobal("fetch", mocks.fetch);
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
 
   it("posts a fixed report to the selected property with its dedicated grant", async () => {
     mocks.fetch.mockResolvedValue(
@@ -207,24 +314,47 @@ describe("ga4Client data API", () => {
     expect(mocks.getAccessToken).toHaveBeenCalledTimes(1);
   });
 
-  it("classifies quota failures and retains a safe retry delay", async () => {
-    mocks.fetch.mockResolvedValue(
-      new Response('{"error":{"message":"private upstream detail"}}', {
-        status: 429,
-        headers: { "retry-after": "120" },
-      }),
-    );
+  it("returns a report Google accepts after refusing it with a 429", async () => {
+    vi.useFakeTimers();
+    mocks.fetch
+      .mockResolvedValueOnce(new Response("{}", { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ rowCount: 0 }));
     const promise = createGa4DataClient({
       userId: "user_1",
       ga4AccountId: "account_1",
       propertyId: "properties/123",
     }).runReport(reportRequest);
 
-    await expect(promise).rejects.toBeInstanceOf(Ga4DataApiError);
-    await expect(promise).rejects.toMatchObject({
+    await vi.runAllTimersAsync();
+
+    await expect(promise).resolves.toMatchObject({ rowCount: 0 });
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up on a report Google keeps refusing, keeping a safe retry delay", async () => {
+    vi.useFakeTimers();
+    mocks.fetch.mockImplementation(
+      async () =>
+        new Response('{"error":{"message":"private upstream detail"}}', {
+          status: 429,
+          headers: { "retry-after": "120" },
+        }),
+    );
+    const promise = createGa4DataClient({
+      userId: "user_1",
+      ga4AccountId: "account_1",
+      propertyId: "properties/123",
+    }).runReport(reportRequest);
+    const rejection = expect(promise).rejects.toMatchObject({
       status: 429,
       retryAfterSeconds: 120,
     });
+
+    await vi.runAllTimersAsync();
+
+    await rejection;
+    await expect(promise).rejects.toBeInstanceOf(Ga4DataApiError);
+    expect(mocks.fetch).toHaveBeenCalledTimes(3);
   });
 
   it("retains only safe Google error categories from a rejected request", async () => {

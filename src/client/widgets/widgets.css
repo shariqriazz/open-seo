@@ -1,0 +1,45 @@
+/* The widget uses the app's components and theme, with document scrolling
+   instead of the app shell's fixed-height viewport. */
+html,
+body {
+  height: auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+body {
+  touch-action: auto;
+}
+
+button,
+input,
+select {
+  touch-action: manipulation;
+}
+
+.o-embed {
+  height: 100dvh;
+  background: var(--o-canvas);
+}
+.o-embed .o-area-ai-visibility > .o-content {
+  padding: 0;
+  overflow: visible;
+}
+.o-embed .rt-mover:disabled {
+  cursor: default;
+}
+
+.o-embed .o-trail-head {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.o-embed .o-trail-actions {
+  grid-column: 2;
+  grid-row: 1;
+  margin-top: 0;
+}
+@media (min-width: 375px) and (max-width: 767px) {
+  .o-embed .o-area-search-performance .sp-scope-end .sp-dates,
+  .o-embed .o-area-search-performance .sp-scope-end .sp-vs {
+    display: inline;
+  }
+}

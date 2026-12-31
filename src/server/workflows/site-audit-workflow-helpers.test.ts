@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCrawlThrottle } from "@/server/lib/audit/crawl-throttle";
+import { deterministicAuditRowId } from "@/server/lib/audit/ids";
 import { crawlPage } from "@/server/workflows/site-audit-workflow-helpers";
 
 // No crawl gateway and no signing key configured: publicFetch is plain fetch
@@ -18,26 +19,33 @@ const PAGE_HTML =
  * Answer each fetch with the next reply, repeating the last one. Every call
  * builds a fresh Response: a body can only be read (or cancelled) once.
  */
-function stubFetch(...replies: Array<{ status: number; retryAfter?: string }>) {
+function stubFetch(
+  ...replies: Array<{
+    status: number;
+    retryAfter?: string;
+    contentType?: string;
+  }>
+) {
   let index = 0;
   return vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
     const reply = replies[Math.min(index++, replies.length - 1)];
     return new Response(PAGE_HTML, {
       status: reply.status,
       headers: {
-        "content-type": "text/html",
+        "content-type": reply.contentType ?? "text/html",
         ...(reply.retryAfter ? { "retry-after": reply.retryAfter } : {}),
       },
     });
   });
 }
 
-function crawl() {
+function crawl(options?: Parameters<typeof crawlPage>[4]) {
   return crawlPage(
     PAGE_URL,
     0,
     false,
     createCrawlThrottle(Date.now() + 90_000),
+    options,
   );
 }
 
@@ -47,20 +55,102 @@ afterEach(() => {
 });
 
 describe("crawlPage", () => {
+  it.each([
+    [
+      "valid",
+      { "cf-ray": "0123456789abcdef-SJC", "cf-error-type": "525" },
+      { cfRay: "0123456789abcdef-SJC", cfErrorType: "525" },
+    ],
+    ["missing", {}, {}],
+    [
+      "hostile",
+      {
+        "cf-ray": "0123456789abcdef-SJC, private",
+        "cf-error-type": "525".repeat(100),
+        "cf-error-origin": "https://example.com/private?token=secret",
+      },
+      {},
+    ],
+  ] as const)(
+    "logs only safe hosted 525 details with %s headers",
+    async (_, headers, expected) => {
+      vi.useFakeTimers({ now: 0 });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () => {
+          vi.setSystemTime(330);
+          return new Response("private body", { status: 525, headers });
+        });
+
+      const page = await crawl({ hostedAuditId: "audit" });
+
+      expect(page?.statusCode).toBe(525);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls).toStrictEqual([
+        [
+          "site_audit:page_525",
+          {
+            auditId: "audit",
+            pageId: await deterministicAuditRowId("audit", PAGE_URL),
+            phase: "crawl",
+            method: "GET",
+            attempt: 1,
+            startedAt: "1970-01-01T00:00:00.000Z",
+            endedAt: "1970-01-01T00:00:00.330Z",
+            durationMs: 330,
+            status: 525,
+            ...expected,
+          },
+        ],
+      ]);
+    },
+  );
+
+  it("keeps the 525 response even if logging fails", async () => {
+    stubFetch({ status: 525 });
+    vi.spyOn(console, "warn").mockImplementation(() => {
+      throw new Error("logging failed");
+    });
+
+    const page = await crawl({ hostedAuditId: "audit" });
+
+    expect(page?.statusCode).toBe(525);
+  });
+
+  it("keeps the existing crawl error when the hosted GET throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = new Error("connection failed");
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(error);
+
+    const page = await crawl({ hostedAuditId: "audit" });
+
+    expect(page).toMatchObject({ statusCode: 0, fetchClass: "error" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      `Failed to crawl ${PAGE_URL}:`,
+      error,
+    );
+  });
+
   it("waits out the server's Retry-After and keeps the retried page", async () => {
     vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const fetchMock = stubFetch(
       { status: 429, retryAfter: "5" },
       { status: 200 },
     );
 
-    const crawled = crawl();
+    const crawled = crawl({ hostedAuditId: "audit" });
     await vi.advanceTimersByTimeAsync(4_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(2_000);
     const page = await crawled;
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "site_audit:rate_limited",
+      expect.objectContaining({ attempt: 1 }),
+    );
     expect(page?.fetchClass).toBe("ok");
     expect(page?.title).toBe("A page");
     // Recovered, but the crawl window should still slow down after it.
@@ -96,6 +186,38 @@ describe("crawlPage", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(page?.fetchClass).toBe("blocked");
+  });
+
+  it("renders a page blocked by a 403 that isn't HTML", async () => {
+    // Shared-host firewalls refuse before the site, often without an HTML page.
+    stubFetch({ status: 403, contentType: "text/plain" });
+
+    const page = await crawl({
+      render: async () => ({ html: PAGE_HTML, status: 200 }),
+    });
+
+    expect(page).toMatchObject({
+      statusCode: 200,
+      fetchClass: "ok",
+      title: "A page",
+    });
+  });
+
+  it("reads the body of a page with over 1 MB of inline CSS", async () => {
+    // Themes like Avada inline their whole stylesheet in the head.
+    const css = `.a{color:red}`.repeat(100_000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        `<html><head><title>Heavy</title><style>${css}</style></head>` +
+          `<body><h1>Heavy page</h1><p>Some words here</p><a href="/next">Next</a></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      ),
+    );
+
+    const page = await crawl();
+
+    expect(page).toMatchObject({ h1Count: 1, wordCount: 6 });
+    expect(page?.links).toHaveLength(1);
   });
 
   it("preserves extracted metadata and nested values when releasing the HTML", async () => {

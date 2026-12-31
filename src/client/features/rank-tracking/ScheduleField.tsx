@@ -1,6 +1,5 @@
 import { useId, useState } from "react";
-import { Info } from "lucide-react";
-import { Button } from "@/client/components/ui/button";
+import { InfoIcon } from "@phosphor-icons/react";
 import {
   Field,
   FieldDescription,
@@ -43,6 +42,7 @@ type Props = {
   onScheduleTimeChange: (scheduleTime: LocalScheduleTime) => void;
   /** AI visibility pauses tracking instead of offering a manual schedule. */
   allowManual?: boolean;
+  allowedIntervals?: readonly Schedule[];
 };
 
 export function ScheduleField({
@@ -51,11 +51,14 @@ export function ScheduleField({
   scheduleTime,
   onScheduleTimeChange,
   allowManual = true,
+  allowedIntervals,
 }: Props) {
   const id = useId();
-  const items = allowManual
-    ? SCHEDULE_ITEMS
-    : SCHEDULE_ITEMS.filter((item) => item.value !== "manual");
+  const items = SCHEDULE_ITEMS.filter(
+    ({ value }) =>
+      (allowManual || value !== "manual") &&
+      (!allowedIntervals || allowedIntervals.includes(value)),
+  );
   const [showScheduleTime, setShowScheduleTime] = useState(false);
 
   return (
@@ -86,14 +89,13 @@ export function ScheduleField({
             <>
               {" "}
               &middot;{" "}
-              <Button
+              <button
                 type="button"
-                variant="link"
-                className="h-auto p-0 text-xs"
+                className="o-ws-link"
                 onClick={() => setShowScheduleTime(true)}
               >
                 change
-              </Button>
+              </button>
             </>
           )}
         </FieldDescription>
@@ -143,7 +145,7 @@ export function ScheduleField({
       )}
       {schedule === "daily" && (
         <p className="flex items-start gap-1.5 text-xs text-warning">
-          <Info className="mt-0.5 size-3.5 shrink-0" />
+          <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
           Daily checks use 7x more credits than weekly
         </p>
       )}

@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { reportSkillSchema } from "@/types/schemas/reportRuns";
 import { ReportTemplateService } from "@/server/features/reports/services/ReportTemplateService";
 import { captureServerEvent } from "@/server/lib/posthog";
+import { runAfterResponse } from "@/server/lib/background";
 import { DEFAULT_CLIENT_LABEL } from "@/server/mcp/client-label";
 import { buildProjectMeta } from "@/server/mcp/context";
 import { mcpResponse, truncatePreview } from "@/server/mcp/formatters";
@@ -40,7 +42,7 @@ export const listReportTemplatesTool = {
   config: {
     title: "List report templates",
     description:
-      "Lists this project's report templates. Uses no credits. A template is a reusable brief — audience, sections in order, tone, sign-off — that replaces a skill's default report format. Read one only when the user names it or asks for the kind of report it describes; a plain skill run uses the skill's own format. Pass the template's id to save_report as templateId. To reuse one in another project, list it there and save it here.",
+      "List a project's report templates. A template is a reusable brief. Use the selected skill's default structure unless the instructions override it. Keep the evidence, safety and HTML requirements. Read one only when the user names it or asks for the kind of report it describes; a plain skill run uses the skill's own format. Uses no credits. Pass the id of a template you followed to save_report as templateId; to add or edit one, use save_report_template.",
     inputSchema: listInputSchema,
     outputSchema: listOutputSchema,
     annotations: {
@@ -57,6 +59,7 @@ export const listReportTemplatesTool = {
       const blocks = templates.map((template) =>
         [
           `${template.id}  ${template.name}`,
+          ...(template.skill ? [`  Report type: ${template.skill}`] : []),
           `  ${template.description}`,
           "",
           template.instructions,
@@ -78,6 +81,7 @@ export const listReportTemplatesTool = {
             id: template.id,
             name: template.name,
             description: template.description,
+            skill: template.skill,
             instructionsPreview: truncatePreview(template.instructions),
             updatedAt: template.updatedAt,
           })),
@@ -111,11 +115,16 @@ const saveInputSchema = {
     .describe(
       `One line saying when to use this template. Agents read this to decide whether it applies, so name the occasion, not the format. Max ${REPORT_TEMPLATE_MAX_DESCRIPTION_CHARS} characters.`,
     ),
+  skill: reportSkillSchema
+    .nullish()
+    .describe(
+      "Limit the template to this report type. Omit to keep the existing type on edits. Use null for a brief that works across report types.",
+    ),
   instructions: z
     .string()
     .min(1)
     .describe(
-      `Markdown, max ${formatCount(REPORT_TEMPLATE_MAX_INSTRUCTIONS_CHARS)} characters: the audience, the sections in order, the tone, the sign-off, and optionally an accent color as "accent: #1C4ED8". This replaces the skill's default section list and tone — never the seo-report HTML constraints, which always apply.`,
+      `Markdown, max ${formatCount(REPORT_TEMPLATE_MAX_INSTRUCTIONS_CHARS)} characters. Describe the audience, focus, style or desired structure. Evidence, safety and HTML requirements always apply.`,
     ),
 } as const;
 
@@ -132,7 +141,7 @@ export const saveReportTemplateTool = {
   config: {
     title: "Save report template",
     description:
-      "Saves a reusable report brief to this project. Uses no credits. Only do this when the user asks for a template, or agrees to one — a one-off report needs no template. Call list_report_templates first and pass the matching templateId to edit an existing template rather than creating a near-duplicate; a name already used in this project is refused.",
+      "Save a reusable report brief to a project as a template. Do this only when the user asks for a template or agrees to one; a one-off report needs no template. Call list_report_templates first and pass the matching templateId to edit an existing template rather than creating a near-duplicate; a name already used in the project is refused. Uses no credits.",
     inputSchema: saveInputSchema,
     outputSchema: saveOutputSchema,
     annotations: {
@@ -151,6 +160,7 @@ export const saveReportTemplateTool = {
           name: args.name,
           description: args.description,
           instructions: args.instructions,
+          skill: args.skill,
           createdBy: context.auth.clientLabel ?? DEFAULT_CLIENT_LABEL,
           createdByUserId: context.auth.userId,
         });
@@ -158,16 +168,18 @@ export const saveReportTemplateTool = {
       const path = templatesPath(args.projectId);
       const url = buildDashboardUrl(context.baseUrl, path);
 
-      await captureServerEvent({
-        distinctId: context.auth.userId,
-        event: "report_template:saved",
-        organizationId: context.auth.organizationId,
-        properties: {
-          project_id: args.projectId,
-          is_update: !created,
-          source: "mcp",
-        },
-      });
+      await runAfterResponse(
+        captureServerEvent({
+          distinctId: context.auth.userId,
+          event: "report_template:saved",
+          organizationId: context.auth.organizationId,
+          properties: {
+            project_id: args.projectId,
+            is_update: !created,
+            source: "mcp",
+          },
+        }),
+      );
 
       return mcpResponse({
         text: `${created ? "Saved" : "Updated"} report template "${name}" (id ${templateId}) in this project. Pass templateId: "${templateId}" to save_report when you write a report from it. Manage templates at ${url}.`,
@@ -191,7 +203,7 @@ export const deleteReportTemplateTool = {
   config: {
     title: "Delete report template",
     description:
-      "Permanently deletes one reusable report template from this project. Uses no credits. Call list_report_templates to find its templateId. Existing saved reports are kept.",
+      "Permanently delete one reusable report template from a project. Existing saved reports are kept. Uses no credits. Call list_report_templates to find its templateId.",
     inputSchema: deleteInputSchema,
     outputSchema: z.looseObject({
       templateId: z.string(),

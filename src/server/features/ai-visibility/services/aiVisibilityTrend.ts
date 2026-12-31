@@ -1,4 +1,4 @@
-import { groupByProp } from "remeda";
+import { chunk, groupByProp } from "remeda";
 import type {
   AiEngine,
   AiTrend,
@@ -8,9 +8,11 @@ import type {
 } from "@/shared/ai-visibility";
 import {
   aiEngineSchema,
+  type AiTrendBreakdownInput,
   type AiTrendInput,
 } from "@/types/schemas/ai-visibility";
 import {
+  getTrendBreakdown,
   getTrendObservations,
   listTrendRuns,
 } from "../repositories/aiVisibilityTrendRepository";
@@ -19,6 +21,24 @@ import {
 const MIN_COVERAGE = 0.9;
 const DAY_MS = 86_400_000;
 
+/** Anchor the export to the period already on screen, even if the page has been open a while. */
+export async function loadAiTrendBreakdown({
+  projectId,
+  days,
+  end,
+}: AiTrendBreakdownInput) {
+  const start = new Date(Date.parse(end) - days * DAY_MS).toISOString();
+  const { brands, pages } = await getTrendBreakdown(projectId, start, end);
+  const total = brands.reduce((sum, brand) => sum + brand.mentions, 0);
+  return {
+    brands: brands.map((brand) => ({
+      ...brand,
+      share: total ? (100 * brand.mentions) / total : null,
+    })),
+    pages,
+  };
+}
+
 type TrendRow = Awaited<ReturnType<typeof getTrendObservations>>[number];
 interface Tally {
   answers: number;
@@ -26,6 +46,7 @@ interface Tally {
   citations: number;
 }
 interface Cell extends Tally {
+  key: string;
   engine: AiEngine;
 }
 type Cells = Map<string, Cell>;
@@ -152,15 +173,13 @@ function comparison(
 }
 
 /** Run rate over the given cells, or over every cell when none match. */
-function runRate(
-  rows: { key: string; row: TrendRow }[],
-  matched: Set<string>,
-  rate: Rate,
-) {
-  const tally = emptyTally();
-  for (const { key, row } of rows)
-    if (!matched.size || matched.has(key)) addAnswer(tally, row);
-  return round(rate(tally));
+function runRate(answers: Cell[], hits: Cell[], matched: Set<string>) {
+  const total = (cells: Cell[]) =>
+    matched.size
+      ? cells.filter((cell) => matched.has(cell.key)).length
+      : cells.length;
+  const collected = total(answers);
+  return collected ? round((total(hits) / collected) * 100) : null;
 }
 
 /**
@@ -172,34 +191,48 @@ export async function loadAiTrend(input: AiTrendInput): Promise<AiTrend> {
   const end = Date.now();
   const split = new Date(end - input.days * DAY_MS).toISOString();
   const start = new Date(end - 2 * input.days * DAY_MS).toISOString();
-  const runs = await listTrendRuns(input.projectId, start);
-  const rowsByRun = groupByProp(
-    await getTrendObservations(runs.map((run) => run.id)),
-    "runId",
-  );
+  const through = new Date(end).toISOString();
+  const runs = await listTrendRuns(input.projectId, start, through);
   const periods = {
     current: { cells: new Map() as Cells, coverage: emptyCoverage() },
     previous: { cells: new Map() as Cells, coverage: emptyCoverage() },
   };
-  const runRows = runs.map((run) => {
+  const addRun = (run: (typeof runs)[number], all: TrendRow[]) => {
     const period = run.createdAt > split ? periods.current : periods.previous;
-    const all = rowsByRun[run.id] ?? [];
     // Prompts that name the brand would always mention it.
     const rows = all.filter((row) => !row.branded);
     const coverage = emptyCoverage();
     addCoverage(coverage, rows);
     addCoverage(period.coverage, rows);
-    const keyed = rows.map((row) => ({ key: cellKey(row, run), row }));
-    for (const { key, row } of keyed) {
+    const answers: Cell[] = [];
+    const mentioned: Cell[] = [];
+    const cited: Cell[] = [];
+    for (const row of rows) {
+      const key = cellKey(row, run);
       const cell = period.cells.get(key) ?? {
+        key,
         engine: row.engine,
         ...emptyTally(),
       };
       addAnswer(cell, row);
       period.cells.set(key, cell);
+      if (!answered(row)) continue;
+      answers.push(cell);
+      if (row.mentioned) mentioned.push(cell);
+      if (row.cited) cited.push(cell);
     }
-    return { run, coverage, keyed };
-  });
+    return { run, coverage, answers, mentioned, cited };
+  };
+  // A month of daily runs can hold over 200,000 answers, too many to keep in
+  // memory at once. Each run keeps only which cells it answered.
+  const runRows: ReturnType<typeof addRun>[] = [];
+  for (const some of chunk(runs, 10)) {
+    const rowsByRun = groupByProp(
+      await getTrendObservations(some.map((run) => run.id)),
+      "runId",
+    );
+    for (const run of some) runRows.push(addRun(run, rowsByRun[run.id] ?? []));
+  }
   const { current, previous } = periods;
   const mentions = metric(current.cells, previous.cells, mentionRate);
   const citations = metric(current.cells, previous.cells, citationRate);
@@ -228,7 +261,7 @@ export async function loadAiTrend(input: AiTrendInput): Promise<AiTrend> {
     comparison: status,
     current: {
       start: split,
-      end: new Date(end).toISOString(),
+      end: through,
       coverage: current.coverage,
     },
     previous: { start, end: split, coverage: previous.coverage },
@@ -245,11 +278,11 @@ export async function loadAiTrend(input: AiTrendInput): Promise<AiTrend> {
           citations: shown(metric(now, before, citationRate)),
         };
       }),
-    runs: runRows.map(({ run, coverage, keyed }) => ({
+    runs: runRows.map(({ run, coverage, answers, mentioned, cited }) => ({
       runId: run.id,
       createdAt: run.createdAt,
-      mentionRate: runRate(keyed, matched.mention, mentionRate),
-      citationRate: runRate(keyed, matched.citation, citationRate),
+      mentionRate: runRate(answers, mentioned, matched.mention),
+      citationRate: runRate(answers, cited, matched.citation),
       coverage,
     })),
   };

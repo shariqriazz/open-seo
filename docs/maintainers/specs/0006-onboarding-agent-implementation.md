@@ -10,8 +10,8 @@ Objects + a Workflow. We dropped all of that (see "Why not Think / Workflows").
 > **Update (June 2026):** the shipped implementation diverged from the plan
 > below. The deterministic seed + synthesis pipeline — and its `claimRun`
 > run-status guard and `skipBalanceAssert` bypass — was replaced by an on-demand
-> chat: Sam calls two tools (`read_website`, `get_seo_metrics`) and writes the
-> strategy itself in-stream (see `src/routes/api/onboarding/chat.ts`). Strategy
+> chat, since retired. The agent called two tools (`read_website`, `get_seo_metrics`) and wrote the
+> strategy itself in-stream. Strategy
 > **persistence** (the `project_context_versions` store + R2 versioning) and the
 > `get_project_context` **MCP tool** are deferred to a later PR. Onboarding
 > spend — DataForSEO **and** LLM tokens — draws down the org's onboarding-plan
@@ -72,7 +72,7 @@ A revert inserts a new row reusing the target's `r2_key` (no new blob).
 `runOnboardingSeed({ projectId, organizationId, userId, userEmail, domain })`:
 
 1. **Admission marker** — atomic `UPDATE projects SET onboarding_run_status =
-'running' WHERE id = ? AND onboarding_run_status IS NULL`; proceed only if
+   'running' WHERE id = ? AND onboarding_run_status IS NULL`; proceed only if
    one row changed (else a run is already in flight). This is the at-most-once
    guard.
 2. **Discover** — `fetch()` robots.txt + sitemap.xml; shallow fallback.
@@ -102,7 +102,7 @@ already skips Autumn entirely.
   `projectId` (org scoping via `ProjectRepository.getProjectForOrganization`).
   No new transport, so no extra auth surface.
 - `streamText({ model: openrouter(MODEL), system: seededWithContext, messages,
-tools: { update_project_context } })`, returned as a UI message stream.
+  tools: { update_project_context } })`, returned as a UI message stream.
 - `update_project_context({ markdown, note })` writes a new version (author
   `chat`). For v1 it applies directly; the append-only log makes any unwanted
   change one revert away.

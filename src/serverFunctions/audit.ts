@@ -1,18 +1,30 @@
+import { AppError } from "@/server/lib/errors";
+import {
+  getSchedule,
+  saveSchedule,
+} from "@/server/features/audit/services/auditSchedule";
 import { isAuditRenderingAllowed } from "@/server/lib/audit/rendering-policy";
 import { CrawlerCredentialService } from "@/server/features/audit/services/CrawlerCredentialService";
 import { createServerFn } from "@tanstack/react-start";
 import { waitUntil } from "cloudflare:workers";
 import { requireOrgPermission } from "@/server/auth/org-gate";
 import { AuditService } from "@/server/features/audit/services/AuditService";
+import { AuditResultsService } from "@/server/features/audit/services/AuditResultsService";
 import { captureServerEvent } from "@/server/lib/posthog";
-import { requireProjectContext } from "@/serverFunctions/middleware";
+import {
+  requireProjectContext,
+  requireProjectRead,
+} from "@/serverFunctions/middleware";
 import {
   deleteAuditSchema,
   getAuditHistorySchema,
-  getAuditResultsSchema,
+  getAuditIssuesSchema,
+  getAuditPagesSchema,
+  getAuditSummarySchema,
   getAuditStatusSchema,
   getCrawlProgressSchema,
   startAuditSchema,
+  saveAuditScheduleSchema,
 } from "@/types/schemas/audit";
 
 export const startAudit = createServerFn({ method: "POST" })
@@ -26,17 +38,30 @@ export const startAudit = createServerFn({ method: "POST" })
     const renderJavaScript =
       data.renderJavaScript && (await isAuditRenderingAllowed());
 
-    const result = await AuditService.startAudit({
-      actorUserId: context.userId,
-      billingCustomer: context,
-      projectId: context.projectId,
-      startUrl: data.startUrl,
-      maxPages: data.maxPages,
-      lighthouseStrategy: data.lighthouseStrategy,
-      limitTier,
-      renderJavaScript,
-    });
-
+    let result;
+    try {
+      result = await AuditService.startAudit({
+        actorUserId: context.userId,
+        billingCustomer: context,
+        projectId: context.projectId,
+        startUrl: data.startUrl,
+        scope: data.scope,
+        maxPages: data.maxPages,
+        lighthouseStrategy: data.lighthouseStrategy,
+        limitTier,
+        renderJavaScript,
+        excludePaths: data.excludePaths,
+      });
+    } catch (error) {
+      if (
+        error instanceof AppError &&
+        error.code === "AUDIT_ALREADY_RUNNING" &&
+        error.details?.auditId
+      ) {
+        return { auditId: error.details.auditId, alreadyRunning: true };
+      }
+      throw error;
+    }
     waitUntil(
       captureServerEvent({
         distinctId: context.userId,
@@ -51,32 +76,48 @@ export const startAudit = createServerFn({ method: "POST" })
       }),
     );
 
-    return result;
+    return { ...result, alreadyRunning: false };
   });
 
 export const getAuditStatus = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getAuditStatusSchema)
   .handler(async ({ data, context }) => {
     return AuditService.getStatus(data.auditId, context.projectId);
   });
 
-export const getAuditResults = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
-  .validator(getAuditResultsSchema)
+export const getAuditSummary = createServerFn({ method: "POST" })
+  .middleware(requireProjectRead)
+  .validator(getAuditSummarySchema)
   .handler(async ({ data, context }) => {
-    return AuditService.getResults(data.auditId, context.projectId);
+    return AuditResultsService.getSummary(data.auditId, context.projectId);
+  });
+
+export const getAuditPages = createServerFn({ method: "POST" })
+  .middleware(requireProjectRead)
+  .validator(getAuditPagesSchema)
+  .handler(async ({ data, context }) => {
+    const { projectId: _projectId, ...input } = data;
+    return AuditResultsService.getPages(input, context.projectId);
+  });
+
+export const getAuditIssues = createServerFn({ method: "POST" })
+  .middleware(requireProjectRead)
+  .validator(getAuditIssuesSchema)
+  .handler(async ({ data, context }) => {
+    const { projectId: _projectId, ...input } = data;
+    return AuditResultsService.getIssues(input, context.projectId);
   });
 
 export const getAuditHistory = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getAuditHistorySchema)
   .handler(async ({ context }) => {
     return AuditService.getHistory(context.projectId);
   });
 
 export const getCrawlProgress = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getCrawlProgressSchema)
   .handler(async ({ data, context }) => {
     return AuditService.getCrawlProgress(data.auditId, context.projectId);
@@ -94,7 +135,7 @@ export const deleteAudit = createServerFn({ method: "POST" })
   });
 
 export const getAuditCapabilities = createServerFn({ method: "POST" })
-  .middleware(requireProjectContext)
+  .middleware(requireProjectRead)
   .validator(getAuditHistorySchema)
   .handler(async () => ({
     canRenderJavaScript: await isAuditRenderingAllowed(),
@@ -102,3 +143,16 @@ export const getAuditCapabilities = createServerFn({ method: "POST" })
     // CRAWLER_ACCESS_SECRET.
     canStoreCrawlerAccess: await CrawlerCredentialService.hasEncryptionKey(),
   }));
+
+export const getAuditSchedule = createServerFn({ method: "POST" })
+  .middleware(requireProjectRead)
+  .validator(getAuditHistorySchema)
+  .handler(({ context }) => getSchedule(context, context.project.domain));
+
+export const saveAuditSchedule = createServerFn({ method: "POST" })
+  .middleware(requireProjectContext)
+  .validator(saveAuditScheduleSchema)
+  .handler(async ({ context, data }) => {
+    await saveSchedule(context, data);
+    return { success: true };
+  });

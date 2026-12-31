@@ -1,4 +1,3 @@
-import { Parser } from "htmlparser2";
 import { z } from "zod";
 import { getOptionalEnvValue } from "@/server/lib/runtime-env";
 import {
@@ -54,55 +53,10 @@ const widgetPointsSchema = z.object({
   ),
 });
 
-// The JSON data block inside each rank-grid figure. A streaming parse, not a
-// regex: this runs on every view of a stored, user-written document, and a
-// backtracking pattern can be made to burn seconds of CPU per request.
-function widgetBlocks(html: string) {
-  const blocks: string[] = [];
-  let figureDepth = 0;
-  let inBlock = false;
-  let text = "";
-  const parser = new Parser({
-    onopentag(name, attributes) {
-      if (
-        name === "figure" &&
-        (figureDepth > 0 || attributes["data-widget"] === "rank-grid")
-      )
-        figureDepth++;
-      if (
-        figureDepth > 0 &&
-        name === "script" &&
-        attributes.type === "application/json"
-      ) {
-        inBlock = true;
-        text = "";
-      }
-    },
-    ontext(chunk) {
-      if (inBlock) text += chunk;
-    },
-    onclosetag(name) {
-      if (name === "script" && inBlock) {
-        inBlock = false;
-        blocks.push(text);
-      }
-      if (name === "figure" && figureDepth > 0) figureDepth--;
-    },
-  });
-  parser.end(html);
-  return blocks;
-}
-
 // The points of each rank grid in the report, one list per figure.
-function gridsInReport(html: string) {
+function gridsInReport(blocks: unknown[]) {
   const grids: Array<Array<{ lat: number; lng: number }>> = [];
-  for (const block of widgetBlocks(html)) {
-    let data: unknown;
-    try {
-      data = JSON.parse(block);
-    } catch {
-      continue;
-    }
+  for (const data of blocks) {
     const parsed = widgetPointsSchema.safeParse(data);
     if (!parsed.success) continue;
     const points = parsed.data.keywords.flatMap((keyword) => keyword.points);
@@ -151,6 +105,7 @@ function fittedZoomRange(grid: MapArea) {
   const height = (mercatorY(grid.south) - mercatorY(grid.north)) * 256;
   const fit = (w: number, h: number) =>
     Math.log2(Math.min(w / width, h / height));
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- existing nested helper
   const clamp = (zoom: number) =>
     Math.min(REPORT_MAP_MAX_ZOOM, Math.max(0, zoom));
   return {
@@ -189,12 +144,12 @@ async function mapsKey() {
  * gets its own: a report covering several locations would otherwise share one
  * grant sized to all of them, and its zooms would hold every map far out.
  */
-export async function createReportMapGrants(html: string) {
+export async function createReportMapGrants(blocks: unknown[]) {
   const apiKey = await mapsKey();
   if (!apiKey) return [];
   const expiresAt = Math.floor(Date.now() / 1000) + GRANT_TTL_SECONDS;
   const payloads = new Set(
-    gridsInReport(html).map((points) => {
+    gridsInReport(blocks).map((points) => {
       const scope = mapGrantScope(points);
       return [
         scope.area.south.toFixed(5),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { dataforseoPricing } from "@/server/lib/dataforseo/pricing";
 import { creditsForProviderUsd } from "@/shared/billing";
+import { estimateLocalScheduledCheckCost } from "@/shared/local-seo";
 import { estimateRankCheckCredits } from "@/shared/rank-tracking";
 
 const location = { locationCode: 2840, languageCode: "en" };
@@ -29,19 +30,77 @@ describe("dataforseoPricing", () => {
       credits: 39,
     },
     {
-      name: "live SERP at the default depth (2 pages)",
-      estimateUsd: dataforseoPricing.serp.live({ keyword: "seo", ...location }),
-      rawUsd: 0.0035,
+      name: "SERP search at the default depth (page 1), poisoned-page check included",
+      estimateUsd: dataforseoPricing.serp.taskPost({
+        keyword: "seo",
+        ...location,
+      }),
+      rawUsd: 0.0024,
+      credits: 4,
+    },
+    {
+      name: "SERP search with final URLs (standard queue, half the rate)",
+      estimateUsd: dataforseoPricing.serp.taskPost({
+        keyword: "seo",
+        ...location,
+        finalUrls: true,
+      }),
+      rawUsd: 0.0012,
+      credits: 2,
+    },
+    {
+      name: "Google Jobs search at depth 20 (high priority, measured)",
+      estimateUsd: dataforseoPricing.serp.googleJobsTaskPost({
+        keyword: "registered nurse",
+        ...location,
+        depth: 20,
+      }),
+      rawUsd: 0.0024,
+      credits: 4,
+    },
+    {
+      name: "SERP search at depth 20",
+      estimateUsd: dataforseoPricing.serp.taskPost({
+        keyword: "seo",
+        ...location,
+        depth: 20,
+      }),
+      rawUsd: 0.0033,
       credits: 5,
     },
     {
-      name: "live SERP for a keyword with a search operator (billed 5x)",
-      estimateUsd: dataforseoPricing.serp.live({
+      name: "SERP search at depth 100",
+      estimateUsd: dataforseoPricing.serp.taskPost({
+        keyword: "seo",
+        ...location,
+        depth: 100,
+      }),
+      rawUsd: 0.0105,
+      credits: 14,
+    },
+    {
+      name: "SERP search for a keyword with a search operator (billed 5x)",
+      estimateUsd: dataforseoPricing.serp.taskPost({
         keyword: "site:example.com seo",
         ...location,
       }),
-      rawUsd: 0.0175,
-      credits: 23,
+      rawUsd: 0.012,
+      credits: 16,
+    },
+    {
+      name: "Google Maps scheduled task_post (45 standard-queue points)",
+      estimateUsd: dataforseoPricing.serp.localRankCheckTaskPost({
+        tasks: Array.from({ length: 45 }, (_, i) => ({
+          tag: String(i),
+          keyword: "plumber",
+          locationCoordinate: "45.52,-122.68,14z",
+        })),
+        languageCode: "en",
+        device: "mobile",
+        depth: 20,
+      }),
+      rawUsd: 0.027,
+      credits: estimateLocalScheduledCheckCost(45).costCredits,
     },
     {
       name: "Lighthouse run",
@@ -130,6 +189,26 @@ describe("dataforseoPricing", () => {
       billedUsd: 0.0024,
     },
     {
+      name: "rank check read at depth 40, poisoned-page check included",
+      estimateUsd: dataforseoPricing.serp.rankCheckTaskPost({
+        tasks: [{ keyword: "x", keywordId: "kw", device: "desktop" }],
+        ...location,
+        depth: 40,
+      }),
+      billedUsd: 0.00255,
+    },
+    {
+      name: "rank check read of an operator keyword, poisoned-page check included",
+      estimateUsd: dataforseoPricing.serp.rankCheckTaskPost({
+        tasks: [
+          { keyword: "site:x.com x", keywordId: "kw", device: "desktop" },
+        ],
+        ...location,
+        depth: 10,
+      }),
+      billedUsd: 0.006,
+    },
+    {
       name: "Claude response with web search",
       estimateUsd: dataforseoPricing.aiSearch.llmResponse({
         userPrompt: "x",
@@ -142,7 +221,11 @@ describe("dataforseoPricing", () => {
   ])(
     "holds at least the measured bill: $name",
     ({ estimateUsd, billedUsd }) => {
-      expect(estimateUsd).toBeGreaterThanOrEqual(billedUsd);
+      // Metering reserves and settles in credits, and summed prices carry
+      // float error a USD comparison would trip on.
+      expect(creditsForProviderUsd(estimateUsd)).toBeGreaterThanOrEqual(
+        creditsForProviderUsd(billedUsd),
+      );
     },
   );
 
@@ -159,35 +242,15 @@ describe("dataforseoPricing", () => {
       })),
       ...location,
       depth: 20,
-      targetDomain: "example.com",
     });
-    // The estimate is the worst case: this post plus two queued retries.
-    expect(3 * creditsForProviderUsd(estimateUsd)).toBe(
-      estimateRankCheckCredits(keywords, "desktop", 20, "queued").costCredits,
-    );
-  });
-
-  it("prices a live operator rank check the way the rank check estimate does", () => {
-    const keyword = "site:example.com seo";
-    const liveUsd = dataforseoPricing.serp.rankCheck({
-      keyword,
-      keywordId: "id",
-      ...location,
-      device: "desktop",
-      depth: 20,
-      targetDomain: "example.com",
+    // Two reads, one extra credit if retries split, then one URL conversion.
+    const converterUsd = dataforseoPricing.serp.gotoUrls({
+      gotoUrls: ["https://google.com/goto?url=1"],
     });
-    const retryUsd = dataforseoPricing.serp.rankCheckTaskPost({
-      tasks: [{ keyword, keywordId: "id", device: "desktop" }],
-      ...location,
-      depth: 20,
-      targetDomain: "example.com",
-    });
-    // The estimate is the worst case: the live call plus two queued retries.
-    expect(
-      creditsForProviderUsd(liveUsd) + 2 * creditsForProviderUsd(retryUsd),
-    ).toBe(
-      estimateRankCheckCredits([keyword], "desktop", 20, "live").costCredits,
+    expect(estimateRankCheckCredits(keywords, "desktop", 20).costCredits).toBe(
+      2 * creditsForProviderUsd(estimateUsd) +
+        1 +
+        creditsForProviderUsd(converterUsd),
     );
   });
 });

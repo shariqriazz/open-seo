@@ -1,9 +1,18 @@
 import { z } from "zod";
 
+// MCP Apps draw the structured results of these tools inside the conversation.
 export enum WidgetTool {
   SearchConsole = "get_search_console_performance",
   Serp = "get_serp_results",
 }
+
+/** The widgets an MCP client can show, each through its show_ tool. */
+export const MCP_WIDGET_TOOLS = [
+  WidgetTool.SearchConsole,
+  WidgetTool.Serp,
+] as const;
+
+export type McpWidgetTool = (typeof MCP_WIDGET_TOOLS)[number];
 
 export const MCP_WIDGET_URI = "ui://openseo/research-v1.html";
 
@@ -43,6 +52,7 @@ export const searchConsoleSchema = z.looseObject({
   connectUrl: z.string().optional(),
   setupDocsUrl: z.string().optional(),
   siteUrl: z.string().optional(),
+  scope: z.string().optional(),
   startDate: z.string().optional(),
   endDate: z.string().optional(),
   dimensions: z.array(z.string()).optional(),
@@ -54,7 +64,7 @@ export const searchConsoleSchema = z.looseObject({
         clicks: z.number(),
         impressions: z.number(),
         ctr: z.number(),
-        // Google omits position for discover and googleNews searches.
+        // Google omits position for discover, googleNews, and scope "generativeAi".
         position: z.number().optional(),
       }),
     )
@@ -68,9 +78,8 @@ export type SearchConsoleData = z.infer<typeof searchConsoleSchema>;
 
 export const serpItemSchema = z.looseObject({
   type: z.string().nullish(),
-  rank: z.number().nullable(),
-  // Older cached SERPs may not include an organic rank.
-  organicRank: z.number().nullish(),
+  // Google's organic position; null on SERP features.
+  position: z.number().nullable(),
   title: z.string().nullable(),
   url: z.string().nullable(),
   domain: z.string().nullable(),

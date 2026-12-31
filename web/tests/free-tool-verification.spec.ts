@@ -32,8 +32,10 @@ test.beforeEach(async ({ page }) => {
   );
   // Never call the paid provider endpoints from these browser tests.
   await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/privacy-region") return route.continue();
     requests.push({
-      path: new URL(route.request().url()).pathname,
+      path,
       token: route.request().postDataJSON()?.turnstileToken,
     });
     return route.fulfill({ status: 503, json: { error: "Test response" } });
@@ -56,9 +58,36 @@ const solve = (page: Page, token = "verified-token") =>
     token,
   );
 
+test("keyword-generator keeps the keyword and country entered before hydration", async ({
+  page,
+}) => {
+  let resumeScripts!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    resumeScripts = resolve;
+  });
+  await page.route("**/*", async (route) => {
+    if (route.request().resourceType() === "script") await paused;
+    await route.fallback();
+  });
+  await page.goto("/keyword-generator", { waitUntil: "commit" });
+  await page.getByLabel("Topic or keyword").fill("invoice software");
+  await page.locator("#keyword-generator-country").selectOption("2826");
+  resumeScripts();
+
+  await page.waitForFunction(() => window.turnstileTest?.rendered === 1);
+  await solve(page);
+  const submitted = page.waitForRequest("**/api/keyword-generator");
+  await page.getByRole("button", { name: "Find keywords" }).click();
+  expect((await submitted).postDataJSON()).toMatchObject({
+    keyword: "invoice software",
+    locationCode: 2826,
+  });
+});
+
 const tools = [
   ["backlink-checker", "backlink-target", "backlink-check"],
   ["spam-score-checker", "spam-target", "spam-score-checker"],
+  ["da-pa-checker", "rank-target", "da-pa-checker"],
   ["website-traffic-checker", "traffic-target", "website-traffic-checker"],
   ["competitor-analysis", "competitor-domain", "competitor-analysis"],
   ["domain-age-checker", "age-domains", "domain-age-checker"],

@@ -1,7 +1,9 @@
 import type { ServerContext } from "@modelcontextprotocol/server";
+import type { ReportChoice } from "@/types/schemas/reportRuns";
 import { z } from "zod";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { resolveClientLabel } from "@/server/mcp/client-label";
+import { isGuestEmail } from "@/shared/guest-account";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 
 export type ToolAuthContext = {
@@ -9,8 +11,8 @@ export type ToolAuthContext = {
   userEmail: string;
   // The one organization every tool call is bound to. Hosted credentials
   // (OAuth grants, API keys) are pinned at creation to the org that was active
-  // then and re-checked against a live membership on every request; self-host
-  // and SAM are bound to their single org / the chat's project org.
+  // then and re-checked against a live membership on every request. Self-host
+  // uses a single organization.
   organizationId: string;
   // Org role for permission gates (owner/admin/member, comma-joined when
   // multiple). Hosted: stamped per request from the member row in
@@ -18,26 +20,40 @@ export type ToolAuthContext = {
   role: string;
   scopes: string[];
   // OAuth client id, the literal "api_key", or null for first-party callers
-  // (self-host transports, SAM). See isHostedMcpClient.
+  // (self-host transports, embeds). See isHostedMcpClient.
   clientId: string | null;
   baseUrl: string;
   // Which client made the call ("Claude Code", "Codex", "API key", …), for
   // display only — a self-reported hint, never an identity. Reports stamp it
   // into `created_by`; nothing authorizes, filters or bills on it. Always set
-  // on the MCP path; absent on hand-built contexts (SAM), which name
-  // themselves at the tool instead.
+  // on the MCP path.
   clientLabel?: string;
+  source?: "agent";
 };
 
 export type ToolContext = {
   auth: ToolAuthContext;
-  // The in-app agent's turn id, so a tool call's telemetry can be joined to
-  // the `sam:turn` event of the turn that made it. Absent for MCP transports.
-  turnId?: string;
+  /** Only the in-app generator can supply the editor's validated choices. */
+  reportChoice?: ReportChoice;
 };
 
 export const MCP_AUTH_CONTEXT_PROP = "openSeoAuth";
 export const MCP_ROUTE = "/mcp";
+
+// Inspect historical props before Zod strips fields that tools no longer use.
+const legacyGrant = z.object({
+  [MCP_AUTH_CONTEXT_PROP]: z.object({
+    guestClaimToken: z.unknown().optional(),
+    userEmail: z.string().optional(),
+  }),
+});
+
+export function isRetiredGrant(props: unknown) {
+  const context = legacyGrant.safeParse(props).data?.[MCP_AUTH_CONTEXT_PROP];
+  return (
+    context?.guestClaimToken !== undefined || isGuestEmail(context?.userEmail)
+  );
+}
 
 const applicationAuthContextSchema = z.object({
   userId: z.string().min(1),
@@ -115,7 +131,7 @@ function readClientTitle(context: ToolCallContext): string | undefined {
 }
 
 // Hosted credentials always carry a client identity: an OAuth client id or
-// "api_key". First-party callers (self-host transports, SAM) have none. Gates
+// "api_key". First-party callers (self-host transports, embeds) have none. Gates
 // hosted-only side effects such as finishing the onboarding wizard.
 export function isHostedMcpClient(auth: Pick<ToolAuthContext, "clientId">) {
   return auth.clientId !== null;
@@ -183,4 +199,22 @@ export function buildProjectMeta(
     projectId,
     url: path ? buildDashboardUrl(context.baseUrl, path, params) : undefined,
   };
+}
+
+/**
+ * Ends a tool's text with a link to its result in the app, for a result the
+ * project keeps (saved keywords, an audit, a tracker's checks), so the user can
+ * open it there. Only hosted MCP clients get this link.
+ * utm_content tells these visits apart from the agent's other links in.
+ */
+export function withSavedResultLink(
+  text: string,
+  context: { auth: Pick<ToolAuthContext, "clientId">; baseUrl: string },
+  path: string,
+) {
+  if (!isHostedMcpClient(context.auth)) return text;
+  const url = buildDashboardUrl(context.baseUrl, path, {
+    utm_content: "saved_result",
+  });
+  return `${text}\n\nSaved to your OpenSEO project: ${url}`;
 }

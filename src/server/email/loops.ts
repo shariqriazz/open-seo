@@ -1,81 +1,16 @@
 import { env } from "cloudflare:workers";
 import {
   getContactNameParts,
+  sendLoopsEvent,
   updateLoopsContact,
 } from "@/server/email/loops-client";
-
-const LOOPS_TRANSACTIONAL_URL = "https://app.loops.so/api/v1/transactional";
+import type { WeeklyReportEventProperties } from "@/server/features/weekly-report/weeklyReportContent";
 
 function getOptionalEnv(name: string) {
   const value: unknown = Reflect.get(env, name);
   const trimmed = typeof value === "string" ? value.trim() : "";
 
   return trimmed || null;
-}
-
-function getRequiredEnv(name: string) {
-  const value = getOptionalEnv(name);
-
-  if (!value) {
-    throw new Error(`${name} is required in hosted mode`);
-  }
-
-  return value;
-}
-
-function getHostedAuthEmailConfig() {
-  return {
-    apiKey: getRequiredEnv("LOOPS_API_KEY"),
-    verificationTemplateId: getRequiredEnv(
-      "LOOPS_TRANSACTIONAL_VERIFY_EMAIL_ID",
-    ),
-    passwordResetTemplateId: getRequiredEnv(
-      "LOOPS_TRANSACTIONAL_RESET_PASSWORD_ID",
-    ),
-  };
-}
-
-async function sendLoopsTransactionalEmail({
-  apiKey,
-  email,
-  transactionalId,
-  dataVariables,
-}: {
-  apiKey: string;
-  email: string;
-  transactionalId: string;
-  dataVariables: Record<string, string>;
-}) {
-  const response = await fetch(LOOPS_TRANSACTIONAL_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      transactionalId,
-      email,
-      addToAudience: false,
-      dataVariables,
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-
-  if (response.ok) {
-    return;
-  }
-
-  const errorPayload = await response.json().catch(() => null);
-  console.error("Loops transactional email error:", {
-    status: response.status,
-    email,
-    transactionalId,
-    errorPayload,
-  });
-
-  throw new Error(
-    `Failed to send Loops transactional email (${response.status})`,
-  );
 }
 
 export async function upsertHostedSignupContact({
@@ -156,71 +91,31 @@ export async function updateProductUpdatesSubscription({
   });
 }
 
-export async function sendHostedVerificationEmail({
-  email,
-  confirmationUrl,
-}: {
-  email: string;
-  confirmationUrl: string;
-}) {
-  const config = getHostedAuthEmailConfig();
-  await sendLoopsTransactionalEmail({
-    apiKey: config.apiKey,
-    email,
-    transactionalId: config.verificationTemplateId,
-    dataVariables: {
-      appName: "OpenSEO",
-      confirmationUrl,
-    },
-  });
+/** The weekly Search Console report's Loops workflow settings, or null until
+ *  both are set: the cron sends nothing before the Loops workflow is started. */
+export function getWeeklyReportEventConfig() {
+  const apiKey = getOptionalEnv("LOOPS_API_KEY");
+  const eventName = getOptionalEnv("LOOPS_WEEKLY_REPORT_EVENT_NAME");
+  return apiKey && eventName ? { apiKey, eventName } : null;
 }
 
-export async function sendHostedInvitationEmail({
-  email,
-  inviteUrl,
-  organizationName,
-  inviterName,
-  inviterEmail,
-}: {
+export async function sendWeeklyReportEvent(input: {
+  config: { apiKey: string; eventName: string };
+  userId: string;
   email: string;
-  inviteUrl: string;
-  organizationName: string;
-  inviterName: string;
-  inviterEmail: string;
+  idempotencyKey: string;
+  eventProperties: WeeklyReportEventProperties;
 }) {
-  // Not part of getHostedAuthEmailConfig(): that trio gates hasHostedAuthConfig
-  // and adding a new required var there would brick existing deployments.
-  const apiKey = getRequiredEnv("LOOPS_API_KEY");
-  const templateId = getRequiredEnv("LOOPS_TRANSACTIONAL_INVITATION_ID");
-  await sendLoopsTransactionalEmail({
-    apiKey,
-    email,
-    transactionalId: templateId,
-    dataVariables: {
-      appName: "OpenSEO",
-      inviteUrl,
-      organizationName,
-      inviterName,
-      inviterEmail,
+  return sendLoopsEvent({
+    apiKey: input.config.apiKey,
+    idempotencyKey: input.idempotencyKey,
+    retryRateLimit: true,
+    payload: {
+      email: input.email,
+      userId: input.userId,
+      eventName: input.config.eventName,
+      eventProperties: input.eventProperties,
     },
-  });
-}
-
-export async function sendHostedPasswordResetEmail({
-  email,
-  resetUrl,
-}: {
-  email: string;
-  resetUrl: string;
-}) {
-  const config = getHostedAuthEmailConfig();
-  await sendLoopsTransactionalEmail({
-    apiKey: config.apiKey,
-    email,
-    transactionalId: config.passwordResetTemplateId,
-    dataVariables: {
-      appName: "OpenSEO",
-      resetUrl,
-    },
+    logContext: { action: "weekly-report" },
   });
 }

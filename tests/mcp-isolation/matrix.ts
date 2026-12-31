@@ -34,6 +34,7 @@ export function foreignProjectCalls(b: Tenant, seeded: SeededData): ToolCall[] {
       },
     },
     { name: "list_saved_keywords", arguments: { projectId } },
+    { name: "get_suggested_keywords", arguments: { projectId } },
     { name: "save_keywords", arguments: { projectId, keywords: [INTRUDER] } },
     {
       name: "remove_saved_keywords",
@@ -74,6 +75,7 @@ export function foreignProjectCalls(b: Tenant, seeded: SeededData): ToolCall[] {
     },
     { name: "export_ai_visibility_data", arguments: { projectId } },
     { name: "get_audit_status", arguments: { projectId } },
+    { name: "archive_project", arguments: { projectId } },
   ];
 }
 

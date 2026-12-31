@@ -3,24 +3,17 @@
     // Alchemy deploy stack (run by the alchemy CLI, not imported by the app)
     "deploy/alchemy/alchemy.run.ts",
     "deploy/alchemy/alchemy.preview-access.run.ts",
-    // Site-audit aux worker entry (wrangler.audit.jsonc)
-    "src/audit-worker.ts",
     // Docker self-hosting entry (wrangler.standalone.json)
     "src/standalone-server.ts",
     // Separately bundled MCP App, served as an inline HTML resource.
-    "src/client/mcp-widgets/main.tsx",
+    "src/client/widgets/main.tsx",
     // Every App manifest and Worker, read by the everyapp CLI and the
     // Cloudflare Vite plugin 2.x (AUTH_MODE=everyapp)
     "everyapp.config.ts",
     "cloudflare.config.ts",
     // Detect Tanstack Start Routes
-    "src/start.ts",
-    "src/router.tsx",
     "src/routes/**/*.ts",
     "src/routes/**/*.tsx",
-    // Drizzle config (plugin disabled due to cloudflare:workers import issues)
-    "drizzle/sqlite.config.ts",
-    "drizzle/pg.config.ts",
     // DB schema — exports consumed via `import * as schema` / drizzle()
     "src/db/index.ts",
     "src/db/schema.ts",
@@ -29,8 +22,6 @@
     "src/db/pg/schema.ts",
     // Standalone CLI/dev scripts, invoked via package.json scripts
     "scripts/**",
-    // shadcn components are copied in whole; pages use only some exports
-    "src/client/components/ui/**",
   ],
   // tests/badseo/ is the standalone broken-SEO fixture worker (own deps/config),
   // like web/ it isn't part of the app's module graph.
@@ -46,8 +37,9 @@
     "!.claude/**",
   ],
   "ignore": ["drizzle/remote-d1.config.ts"],
-  // GitHub CLI, used by deploy:prod; installed system-wide, not via npm
-  "ignoreBinaries": ["gh"],
+  // An export also used in its own file, like a zod schema beside its
+  // z.infer type, is not dead code.
+  "ignoreExportsUsedInFile": true,
   // Disable Drizzle plugin - it tries to load drizzle/sqlite.config.ts which imports cloudflare:workers
   "drizzle": false,
   "ignoreDependencies": [
@@ -59,6 +51,11 @@
     "miniflare",
     // Installed in the browser image from deploy/standalone/browser/package.json.
     "puppeteer-core",
+    // Oxlint finds this package's `tsrs-lint` and runs its type-aware rules
+    // and type check through it (`pnpm lint`).
+    "tsrs",
+    // Its SVG files are loaded through import.meta.glob (CountryFlag.tsx)
+    "country-flag-icons",
     // Tailwindcss used via @tailwindcss/vite plugin
     "tailwindcss",
     // Imported by app.css; shadcn is also the component CLI

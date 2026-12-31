@@ -1,3 +1,4 @@
+import { normalizeAiSuggestion } from "@/shared/ai-prompt-suggestions";
 import {
   getIsoCountryCode,
   LOCATION_OPTIONS,
@@ -9,12 +10,14 @@ export type AiEngine =
   | "chatgpt"
   | "gemini"
   | "google_ai_overview"
+  | "google_ai_mode"
   | "claude"
   | "perplexity";
 export const AI_ENGINE_LABELS: Record<AiEngine, string> = {
   chatgpt: "ChatGPT",
   gemini: "Gemini",
   google_ai_overview: "Google AI Overviews",
+  google_ai_mode: "Google AI Mode",
   claude: "Claude",
   perplexity: "Perplexity",
 };
@@ -30,22 +33,80 @@ export function aiEngineUsesModelApi(
 }
 /**
  * Raw DataForSEO USD for one answer, standard queue. AI Overviews is one
- * organic SERP page ($0.0006) plus the async overview load ($0.0006).
+ * organic SERP page ($0.0006) plus the async overview load ($0.0006). AI Mode
+ * is one AI Mode SERP task.
  */
 export const AI_RECORD_COST_USD = 0.0012;
 /**
- * Raw DataForSEO USD for one live answer, used by manual runs. AI Overviews is
+ * Raw DataForSEO USD for one live answer, used by small runs. AI Overviews is
  * one live organic SERP page ($0.002) plus the async overview load ($0.002).
+ * AI Mode is one live AI Mode SERP task.
  */
 export const AI_LIVE_RECORD_COST_USD = 0.004;
 export type AiScheduleInterval = "daily" | "weekly" | "monthly";
 export type AiObservationStatus = "pending" | "completed" | "failed";
 /** Prompts without a chosen topic are grouped here. */
 export const AI_DEFAULT_TOPIC = "General";
+/** Unarchived prompts one project can track. */
+export const AI_PROMPT_LIMIT = 1000;
+/** The limit with Claude or Perplexity on, whose answers cost far more. */
+export const AI_MODEL_API_PROMPT_LIMIT = 300;
+
+export function aiPromptLimit(engines: readonly AiEngine[]) {
+  return engines.some(aiEngineUsesModelApi)
+    ? AI_MODEL_API_PROMPT_LIMIT
+    : AI_PROMPT_LIMIT;
+}
+/**
+ * Live answers per workflow step. A Worker holds 6 connections open at once,
+ * so a larger step only queues calls behind the first 6.
+ */
+export const AI_LIVE_ANSWERS_PER_STEP = 6;
+export const AI_SEARCH_ATTEMPTS = 3;
+
+/**
+ * A run with more answers than this collects through the cheaper standard
+ * queue, like every scheduled one. In December 2026, live runs of 101-200
+ * answers took 37 minutes at the median and 68 at the 90th percentile; queued
+ * ones took 13 and 32. The gap widens with size, and a live run of thousands
+ * of answers can reach the 12-hour cutoff.
+ */
+const AI_LIVE_RUN_ANSWERS = 100;
+
+/** Whether a run collects through the standard queue instead of live. */
+export function aiRunIsQueued(trigger: AiRun["trigger"], answers: number) {
+  return trigger === "scheduled" || answers > AI_LIVE_RUN_ANSWERS;
+}
+
+/** Answers the normal 30-minute collection window has time for. */
+const AI_QUEUED_WINDOW_ANSWERS = 600;
+/** The slowest pace a larger queued run is given time for. */
+const AI_QUEUED_ANSWERS_PER_MINUTE = 20;
+
+/** Extra collection time for a large queued run. */
+export function aiQueuedExtraMinutes(answers: number) {
+  return Math.ceil(
+    Math.max(0, answers - AI_QUEUED_WINDOW_ANSWERS) /
+      AI_QUEUED_ANSWERS_PER_MINUTE,
+  );
+}
+
+/**
+ * How long a Run now or first check takes, in words. Nine in ten finished within this in
+ * December 2026, live or queued. No run then had over 1,200 answers, so above
+ * that it is the time a run is allowed.
+ */
+export function aiCheckDuration(answers: number) {
+  if (answers <= 60) return "a few minutes";
+  if (answers <= AI_QUEUED_WINDOW_ANSWERS) return "up to 40 minutes";
+  if (answers <= 1200) return "about an hour";
+  return `up to ${Math.ceil(1 + aiQueuedExtraMinutes(answers) / 60)} hours`;
+}
 export interface AiPrompt {
   id: string;
   text: string;
   topic: string;
+  excludeFromMetrics: boolean;
   paused: boolean;
   archived: boolean;
   branded: boolean;
@@ -56,6 +117,27 @@ export interface AiBrand {
   name: string;
   domain: string;
   own: boolean;
+}
+/** The auto-created project's name. It is never matched as the project's brand. */
+export function isDefaultProjectName(name: string) {
+  return name.trim().toLowerCase() === "default";
+}
+/** The name AI visibility looks for in answers. */
+export function ownBrandName(project: {
+  name: string;
+  brandName: string | null;
+}) {
+  return project.brandName || project.name;
+}
+/**
+ * What a brand goes by, on screen and when matching answers. "Default" names the
+ * auto-created project, not a business, so that project goes by its website. A
+ * competitor can really be called that, so it keeps its name.
+ */
+export function aiBrandLabel(brand: Pick<AiBrand, "name" | "domain" | "own">) {
+  return brand.own && isDefaultProjectName(brand.name)
+    ? brand.domain
+    : brand.name;
 }
 export interface AiTracker {
   id: string;
@@ -80,6 +162,7 @@ export interface AiCapability {
 }
 export interface AiRun {
   id: string;
+  failureNotice: { title: string; detail: string } | null;
   status: "queued" | "running" | "completed" | "partial" | "failed";
   trigger: "baseline" | "scheduled" | "manual";
   expected: number;
@@ -99,9 +182,20 @@ export interface AiTrackerState {
   brands: AiBrand[];
   engines: AiEngine[];
   capabilities: AiCapability[];
+  /** Only set when the newest check contains exclusively excluded prompts. */
+  previousMetricsRunId?: string;
   recentRuns: AiRun[];
   providerConfigured: boolean;
 }
+
+export function trackedPromptTexts(prompts: AiPrompt[]) {
+  return new Set(
+    prompts
+      .filter((prompt) => !prompt.archived)
+      .map((prompt) => normalizeAiSuggestion(prompt.text)),
+  );
+}
+
 export interface AiResearchedPrompt {
   text: string;
   /** Near-duplicate prompts merged into this one. */
@@ -116,11 +210,30 @@ export interface AiResearchedPrompt {
   brandMentioned: boolean;
   tracked: boolean;
 }
+export enum PromptResearchStage {
+  Queued = "queued",
+  Researching = "researching",
+  Collecting = "collecting",
+  Reviewing = "reviewing",
+}
 export interface AiPromptResearchResult {
+  running: boolean;
+  stage?: PromptResearchStage;
+  remainingMs?: number;
+  partial: boolean;
   keyword: string;
-  /** Most common questions first. */
+  /** Most relevant questions first. */
   prompts: AiResearchedPrompt[];
 }
+/** Preserve fractional cents on provider and OpenSEO quotes. */
+export function aiMoney(value: number) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 6,
+  }).format(value);
+}
+
 export interface AiCostEstimate {
   promptCount: number;
   engineCount: number;
@@ -128,9 +241,14 @@ export interface AiCostEstimate {
   providerCostUsd: number;
   costUsd: number;
   costCredits: number;
-  /** A one-off Run now check collects live answers, at the live price. */
+  /** A one-off Run now check, at the live or scheduled price (aiRunIsQueued). */
   runNowCostUsd: number;
   runNowCostCredits: number;
+  /**
+   * First check triggered immediately by enabling this tracker's first
+   * schedule, at the Run now price. Null when enabling it starts no check.
+   */
+  baselineCostUsd: number | null;
   scheduleInterval: AiScheduleInterval;
   checksPerMonth: number;
   monthlyCostUsd: number;
@@ -153,6 +271,7 @@ export interface AiObservationRow {
   prompt: string;
   topic: string;
   branded: boolean;
+  excludeFromMetrics: boolean;
   engine: AiEngine;
   status: AiObservationStatus;
   answerStatus: "answered" | "no_answer" | null;
@@ -273,7 +392,7 @@ export type AiTrendComparison =
   | "no_previous"
   | "no_data";
 export interface AiTrend {
-  days: number;
+  days: 7 | 28 | 90;
   comparison: AiTrendComparison;
   current: AiTrendPeriod;
   previous: AiTrendPeriod;
@@ -284,7 +403,7 @@ export interface AiTrend {
     mentions: AiTrendMetric;
     citations: AiTrendMetric;
   }[];
-  /** One point per finished baseline or scheduled run, oldest first. */
+  /** One point per finished run, oldest first. */
   runs: {
     runId: string;
     createdAt: string;
@@ -299,9 +418,15 @@ export interface AiTrend {
  * engine. Keep in sync with each engine's DataForSEO locations endpoint.
  */
 export const AI_UNSUPPORTED_LOCATIONS: Record<AiEngine, readonly number[]> = {
-  chatgpt: [2275, 2344, 2831, 2832, 2833, 2862],
+  chatgpt: [
+    2016, 2162, 2166, 2184, 2275, 2316, 2344, 2446, 2531, 2534, 2535, 2570,
+    2574, 2580, 2612, 2772, 2831, 2832, 2833, 2862,
+  ],
   gemini: [],
   google_ai_overview: [],
+  // AI Mode has no locations endpoint of its own. Every country and language
+  // in the shared market list had returned an answer by 2026-11-13.
+  google_ai_mode: [],
   claude: liveUnsupportedLocations("claude"),
   perplexity: liveUnsupportedLocations("perplexity"),
 };

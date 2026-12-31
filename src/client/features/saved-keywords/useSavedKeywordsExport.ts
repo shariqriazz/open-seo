@@ -1,89 +1,80 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
-import { formatCentsForCsv } from "@/client/features/keywords/state/keywordControllerActions";
+import {
+  KEYWORD_RESEARCH_HEADERS,
+  formatCentsForCsv,
+} from "@/client/features/keywords/state/keywordControllerActions";
 import { getStandardErrorMessage } from "@/client/lib/error-messages";
 import { exportRows } from "@/client/lib/exportRows";
+import type { CsvValue } from "@/client/lib/csv";
+import { fromUsd, type Money } from "@/client/lib/money";
+import { useMoney } from "@/client/lib/useMoney";
 import { exportSavedKeywords } from "@/serverFunctions/keywords";
 import type { SavedKeywordRow } from "@/types/keywords";
 import type { ExportSavedKeywordsInput } from "@/types/schemas/keywords";
-import type { AppliedSavedKeywordsFilters } from "./savedKeywordsFilterTypes";
-import {
-  SAVED_KEYWORD_EXPORT_HEADERS,
-  savedKeywordExportRow,
-} from "./savedKeywordsUtils";
+const SAVED_KEYWORD_EXPORT_HEADERS = [
+  ...KEYWORD_RESEARCH_HEADERS,
+  "Tags",
+  "Fetched At",
+];
 
-export function useSavedKeywordsExport(params: {
-  projectId: string;
-  appliedFilters: AppliedSavedKeywordsFilters;
-  selectedTagIds: string[];
-  sort: ExportSavedKeywordsInput["sort"];
-  order: ExportSavedKeywordsInput["order"];
-}) {
-  const [exporting, setExporting] = useState<"csv" | "sheets" | null>(null);
-  const [exportingSelection, setExportingSelection] = useState(false);
+function savedKeywordExportRow(row: SavedKeywordRow, money: Money): CsvValue[] {
+  return [
+    row.keyword,
+    row.searchVolume ?? "",
+    row.cpc == null ? "" : fromUsd(row.cpc, money),
+    row.competition ?? "",
+    row.keywordDifficulty ?? "",
+    row.intent ?? "",
+    row.tags.map((tag) => tag.name).join(", "),
+    row.fetchedAt ?? "",
+  ];
+}
 
-  const exportInput = useMemo<ExportSavedKeywordsInput>(
-    () => ({
-      projectId: params.projectId,
-      ...params.appliedFilters,
-      tagIds:
-        params.selectedTagIds.length > 0 ? params.selectedTagIds : undefined,
-      sort: params.sort,
-      order: params.order,
-    }),
-    [
-      params.appliedFilters,
-      params.order,
-      params.projectId,
-      params.selectedTagIds,
-      params.sort,
-    ],
-  );
+export type SavedKeywordsExportFormat = "csv" | "excel" | "sheets";
 
-  const runExport = async (
-    format: "csv" | "sheets",
-    rows: SavedKeywordRow[],
-    scope?: "selection",
-  ) => {
-    const tableRows = rows.map(savedKeywordExportRow);
-    await exportRows({
-      format,
-      feature: "saved_keywords",
-      headers: SAVED_KEYWORD_EXPORT_HEADERS,
-      rows: format === "csv" ? formatCentsForCsv(tableRows) : tableRows,
-      filename: "saved-keywords",
-      scope,
-    });
-  };
+async function runExport(
+  format: SavedKeywordsExportFormat,
+  rows: SavedKeywordRow[],
+  money: Money,
+  scope?: "selection",
+) {
+  const tableRows = rows.map((row) => savedKeywordExportRow(row, money));
+  await exportRows({
+    format,
+    feature: "saved_keywords",
+    headers: SAVED_KEYWORD_EXPORT_HEADERS,
+    // CSV and the Excel copy of it show cents; Sheets keeps raw numbers.
+    rows: format === "sheets" ? tableRows : formatCentsForCsv(tableRows),
+    filename: "saved-keywords",
+    scope,
+  });
+}
 
-  const exportFiltered = async (format: "csv" | "sheets") => {
-    setExporting(format);
+/**
+ * Exports every keyword the filters show (fetched from the server, since the
+ * table holds one page), or the selected rows.
+ */
+export function useSavedKeywordsExport(input: ExportSavedKeywordsInput) {
+  const [exporting, setExporting] = useState(false);
+  const money = useMoney();
+
+  const exportFiltered = async (format: SavedKeywordsExportFormat) => {
+    setExporting(true);
     try {
-      const result = await exportSavedKeywords({ data: exportInput });
-      await runExport(format, result.rows);
+      const result = await exportSavedKeywords({ data: input });
+      await runExport(format, result.rows, money);
     } catch (error) {
       toast.error(getStandardErrorMessage(error, "Could not export"));
     } finally {
-      setExporting(null);
+      setExporting(false);
     }
   };
 
-  const exportSelection = async (
-    format: "csv" | "sheets",
-    selectedRows: SavedKeywordRow[],
-  ) => {
-    setExportingSelection(true);
-    try {
-      await runExport(format, selectedRows, "selection");
-    } finally {
-      setExportingSelection(false);
-    }
-  };
+  const exportSelection = (
+    format: SavedKeywordsExportFormat,
+    rows: SavedKeywordRow[],
+  ) => runExport(format, rows, money, "selection");
 
-  return {
-    exporting,
-    exportingSelection,
-    exportFiltered,
-    exportSelection,
-  };
+  return { exporting, exportFiltered, exportSelection };
 }

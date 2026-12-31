@@ -1,7 +1,10 @@
 import {
   archiveProject,
   createProject,
+  getAccessibleProject,
   getProjectForOrganization,
+  getProjectOrganizationId,
+  isLimitedToPickedProjects,
   listArchivedProjects,
   listProjects,
   listProjectsEnsuringOne,
@@ -9,6 +12,7 @@ import {
   setProjectWebsite,
   updateProject,
 } from "@/server/features/projects/services/projects";
+import { deleteArchivedProject } from "@/server/features/projects/services/deleteProject";
 
 export const ProjectService = {
   listProjects,
@@ -18,6 +22,10 @@ export const ProjectService = {
   setProjectWebsite,
   archiveProject,
   restoreProject,
+  deleteArchivedProject,
   listArchivedProjects,
   getProjectForOrganization,
+  getAccessibleProject,
+  getProjectOrganizationId,
+  isLimitedToPickedProjects,
 } as const;

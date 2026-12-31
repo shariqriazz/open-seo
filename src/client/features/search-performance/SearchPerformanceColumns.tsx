@@ -1,13 +1,13 @@
-import { createColumnHelper, type ColumnDef } from "@tanstack/react-table";
-import type { MutableRefObject } from "react";
-import { makeSelectionColumn } from "@/client/components/table/DataTable";
-import { SortableHeader } from "@/client/components/table/SortableHeader";
+import { ArrowSquareOutIcon } from "@phosphor-icons/react";
+import type { GridColumn } from "@/client/components/optic";
 import { safeHttpUrl } from "@/shared/safe-url";
-import type { SelectionAnchor } from "@/client/components/table/tableSelection";
 import type {
+  getSearchPerformanceOpportunities,
   getSearchPerformanceReport,
   getSearchPerformanceTable,
 } from "@/serverFunctions/searchPerformance";
+import { formatCount, formatCtr, formatPosition } from "./format";
+import { ClickChange } from "./metrics";
 
 export type Report = Extract<
   Awaited<ReturnType<typeof getSearchPerformanceReport>>,
@@ -17,127 +17,200 @@ export type SearchPerformanceTableRow = Extract<
   Awaited<ReturnType<typeof getSearchPerformanceTable>>,
   { connected: true }
 >["rows"][number];
-type DimensionRow = SearchPerformanceTableRow;
-type StrikingRow = Report["strikingDistance"][number];
+export type OpportunityRow = Extract<
+  Awaited<ReturnType<typeof getSearchPerformanceOpportunities>>,
+  { connected: true }
+>["rows"][number];
 
-const numberFormat = new Intl.NumberFormat("en-US");
+// The dashboard formats its Search Console numbers the same way.
+export { formatCount, formatCtr, formatPosition };
 
-export function formatCount(value: number): string {
-  return numberFormat.format(Math.round(value));
+/** A page URL without its scheme, which only pushes the path out of view. */
+export function displayKey(key: string): string {
+  return key.replace(/^https?:\/\//, "");
 }
 
-export function formatCtr(value: number): string {
-  return `${(value * 100).toFixed(1)}%`;
+/**
+ * A page of this property as its path: every page shares the origin, so the
+ * path is the part that tells pages apart. "/" for the home page.
+ */
+export function pagePath(url: string): string {
+  try {
+    const { pathname, search } = new URL(url);
+    return `${pathname}${search}` || "/";
+  } catch {
+    return displayKey(url);
+  }
 }
 
-export function formatPosition(value: number): string {
-  return value.toFixed(1);
+/** The page as a link out, its path as the text. */
+export function PageLink({ url }: { url: string }) {
+  const href = safeHttpUrl(url);
+  const path = pagePath(url);
+  if (!href) return <span title={url}>{path}</span>;
+  return (
+    <a
+      className="sp-page-link"
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      title={url}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <span>{path}</span>
+      <ArrowSquareOutIcon aria-hidden />
+    </a>
+  );
 }
 
-const rightAligned = {
-  headerClassName: "text-right",
-  cellClassName: "text-right tabular-nums",
-} as const;
+/** A page as the row's name, with a way out to the page itself on hover. */
+function PageKey({ url }: { url: string }) {
+  const href = safeHttpUrl(url);
+  return (
+    <span className="sp-key-line">
+      <span className="sp-key" title={url}>
+        {pagePath(url)}
+      </span>
+      {href ? (
+        <a
+          className="sp-out"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          aria-label={`Open ${url}`}
+          title="Open the page"
+          tabIndex={-1}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <ArrowSquareOutIcon aria-hidden />
+        </a>
+      ) : null}
+    </span>
+  );
+}
 
-const dimensionHelper = createColumnHelper<DimensionRow>();
-
-export function buildDimensionColumns(
-  keyLabel: string,
-): ColumnDef<DimensionRow>[] {
+/** The Queries or Pages table. Position only exists for web search. */
+export function dimensionColumns(
+  dimension: "query" | "page",
+  showPosition: boolean,
+): GridColumn<SearchPerformanceTableRow>[] {
   return [
-    dimensionHelper.accessor("key", {
-      enableSorting: false,
-      header: () => keyLabel,
-      cell: ({ getValue }) => (
-        <span className="block max-w-xl truncate" title={getValue()}>
-          {getValue()}
-        </span>
+    {
+      id: "key",
+      header: dimension === "query" ? "Query" : "Page",
+      width: "minmax(140px, 1fr)",
+      cell: (row) =>
+        dimension === "query" ? (
+          <span className="sp-key" title={row.key}>
+            {row.key}
+          </span>
+        ) : (
+          <PageKey url={row.key} />
+        ),
+    },
+    {
+      id: "clicks",
+      header: "Clicks",
+      width: "96px",
+      align: "end",
+      sortable: true,
+      cell: (row) => formatCount(row.clicks),
+    },
+    {
+      id: "change",
+      header: "Change",
+      width: "96px",
+      align: "end",
+      sortable: true,
+      help: "Clicks against the previous period of the same length",
+      cell: (row) => (
+        <ClickChange
+          change={row.prevClicks === null ? null : row.clicks - row.prevClicks}
+        />
       ),
-    }),
-    dimensionHelper.accessor("clicks", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Clicks" align="right" />
-      ),
-      cell: ({ getValue }) => formatCount(getValue()),
-      meta: rightAligned,
-    }),
-    dimensionHelper.accessor("impressions", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Impressions" align="right" />
-      ),
-      cell: ({ getValue }) => formatCount(getValue()),
-      meta: rightAligned,
-    }),
-    dimensionHelper.accessor("ctr", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="CTR" align="right" />
-      ),
-      cell: ({ getValue }) => formatCtr(getValue()),
-      meta: rightAligned,
-    }),
-    dimensionHelper.accessor("position", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Position" align="right" />
-      ),
-      cell: ({ getValue }) => formatPosition(getValue()),
-      meta: rightAligned,
-    }),
+    },
+    {
+      id: "impressions",
+      header: "Impressions",
+      width: "116px",
+      align: "end",
+      sortable: true,
+      hideBelow: 560,
+      cell: (row) => formatCount(row.impressions),
+    },
+    {
+      id: "ctr",
+      header: "CTR",
+      width: "84px",
+      align: "end",
+      sortable: true,
+      hideBelow: 680,
+      help: "Click-through rate: clicks divided by impressions",
+      cell: (row) => formatCtr(row.ctr),
+    },
+    ...(showPosition
+      ? [
+          {
+            id: "position",
+            header: "Position",
+            width: "96px",
+            align: "end" as const,
+            sortable: true,
+            hideBelow: 460,
+            help: "Average position in Google's results. Lower is better: 1 is the top result.",
+            cell: (row: SearchPerformanceTableRow) =>
+              formatPosition(row.position),
+          },
+        ]
+      : []),
   ];
 }
 
-const strikingHelper = createColumnHelper<StrikingRow>();
-
-export function buildStrikingColumns(
-  anchorRef: MutableRefObject<SelectionAnchor | null>,
-): ColumnDef<StrikingRow>[] {
+export function opportunityColumns(): GridColumn<OpportunityRow>[] {
   return [
-    makeSelectionColumn<StrikingRow>(anchorRef),
-    strikingHelper.accessor("query", {
-      enableSorting: false,
-      header: () => "Query",
-      cell: ({ getValue }) => (
-        <span className="block max-w-xs truncate" title={getValue()}>
-          {getValue()}
+    {
+      id: "query",
+      header: "Query",
+      width: "minmax(140px, 1fr)",
+      cell: (row) => (
+        <span className="sp-key" title={row.query}>
+          {row.query}
         </span>
       ),
-    }),
-    strikingHelper.accessor("page", {
-      enableSorting: false,
-      header: () => "Page",
-      // GSC page keys are canonical http(s) URLs of the verified property;
-      // the scheme check is defense-in-depth before rendering an href.
-      cell: ({ getValue }) => (
-        <a
-          href={safeHttpUrl(getValue()) ?? undefined}
-          target="_blank"
-          rel="noreferrer"
-          className="block max-w-sm truncate text-primary underline-offset-4 hover:underline"
-          title={getValue()}
-        >
-          {getValue()}
-        </a>
-      ),
-    }),
-    strikingHelper.accessor("impressions", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Impressions" align="right" />
-      ),
-      cell: ({ getValue }) => formatCount(getValue()),
-      meta: rightAligned,
-    }),
-    strikingHelper.accessor("clicks", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Clicks" align="right" />
-      ),
-      cell: ({ getValue }) => formatCount(getValue()),
-      meta: rightAligned,
-    }),
-    strikingHelper.accessor("position", {
-      header: ({ column }) => (
-        <SortableHeader column={column} label="Position" align="right" />
-      ),
-      cell: ({ getValue }) => formatPosition(getValue()),
-      meta: rightAligned,
-    }),
+    },
+    {
+      id: "page",
+      header: "Page to improve",
+      width: "minmax(160px, 0.9fr)",
+      hideBelow: 720,
+      help: "Your best-ranking page for the query",
+      cell: (row) => <PageLink url={row.page} />,
+    },
+    {
+      id: "impressions",
+      header: "Impressions",
+      width: "104px",
+      align: "end",
+      sortable: true,
+      cell: (row) => formatCount(row.impressions),
+    },
+    {
+      id: "clicks",
+      header: "Clicks",
+      width: "88px",
+      align: "end",
+      sortable: true,
+      hideBelow: 520,
+      cell: (row) => formatCount(row.clicks),
+    },
+    {
+      id: "position",
+      header: "Position",
+      width: "84px",
+      align: "end",
+      sortable: true,
+      help: "Average position in Google's results. Lower is better: 1 is the top result.",
+      cell: (row) => formatPosition(row.position),
+    },
   ];
 }

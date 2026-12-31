@@ -5,20 +5,6 @@ import { cn } from "cn";
 // page background in the light theme, so it would not show on a card.
 // Cells wrap, because tables hold long URLs and titles.
 
-/** The card around a table and its toolbar or footer. The table runs edge to edge. */
-function TableCard({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="table-card"
-      className={cn(
-        "overflow-hidden rounded-xl border border-border bg-card",
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
 function Table({
   className,
   containerClassName,
@@ -56,19 +42,6 @@ function TableBody({ className, ...props }: React.ComponentProps<"tbody">) {
     <tbody
       data-slot="table-body"
       className={cn("[&_tr:last-child]:border-0", className)}
-      {...props}
-    />
-  );
-}
-
-function TableFooter({ className, ...props }: React.ComponentProps<"tfoot">) {
-  return (
-    <tfoot
-      data-slot="table-footer"
-      className={cn(
-        "border-t border-border bg-muted/50 font-medium [&>tr]:last:border-b-0",
-        className,
-      )}
       {...props}
     />
   );
@@ -113,27 +86,4 @@ function TableCell({ className, ...props }: React.ComponentProps<"td">) {
   );
 }
 
-function TableCaption({
-  className,
-  ...props
-}: React.ComponentProps<"caption">) {
-  return (
-    <caption
-      data-slot="table-caption"
-      className={cn("mt-4 text-sm text-muted-foreground", className)}
-      {...props}
-    />
-  );
-}
-
-export {
-  Table,
-  TableCard,
-  TableHeader,
-  TableBody,
-  TableFooter,
-  TableHead,
-  TableRow,
-  TableCell,
-  TableCaption,
-};
+export { Table, TableHeader, TableBody, TableHead, TableRow, TableCell };

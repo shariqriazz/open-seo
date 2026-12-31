@@ -44,8 +44,7 @@ postgres://openseo:openseo@localhost:5433/openseo
 
 The Postgres schema is hand-written (it is the one structural artifact
 `db:generate` does not regenerate) and migrations live in `drizzle/pg/`. Apply
-them with `POSTGRES_DATABASE_URL` set — `drizzle-kit` reads it from the shell
-environment:
+them with `POSTGRES_DATABASE_URL` set in the shell environment or `.env.local`:
 
 ```sh
 POSTGRES_DATABASE_URL=postgres://openseo:openseo@localhost:5433/openseo \
@@ -103,12 +102,14 @@ When you change a table, update **both** dialects:
 - SQLite: `src/db/*.schema.ts` (+ `pnpm db:generate:d1`)
 - Postgres: `src/db/pg/*.schema.ts` (+ `pnpm db:generate:pg`)
 
-`src/db/schema-parity.test.ts` fails CI if the two dialects drift (mismatched
-tables, columns, nullability, primary keys, unique/partial indexes, or FK
-`onDelete`). It compares the schema definitions, **not** the generated
-migrations — so after editing the Postgres schema, always run `pnpm db:generate:pg`
-and commit the new `drizzle/pg/` migration, or a Postgres deploy will be missing
-the change even though the parity test is green.
+Run `pnpm db:generate` to generate migrations for both databases. The generator
+checks that the two schema definitions agree before writing SQL. Review and
+commit the SQL, journal and snapshots for each database.
+
+`pnpm db:check` runs locally and in CI without a database connection. It checks
+table and index definitions, verifies that each migration has a journal entry
+and a snapshot, and compares the latest snapshots with the current schemas.
+Run the migrations locally as well to check how the SQL affects existing rows.
 
 ## Teardown
 

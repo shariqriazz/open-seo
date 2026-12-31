@@ -7,11 +7,16 @@ const SIGNUP_URL = "https://app.openseo.so/sign-up";
 
 type ToolHighlight = { title: string; description: string };
 
+/** A longer answer to a question people bring to the tool, shown above the FAQ. */
+type ToolSection = { heading: string; body: ReactNode };
+
 type ToolFrameProps = {
   tool: FreeTool;
   heading: string;
+  wideHeading?: boolean;
   subhead: string;
   highlights: ToolHighlight[];
+  sections?: ToolSection[];
   faqs: ToolFaq[];
   cta: { heading: string; body: string; featureLabel: string };
   children: ReactNode;
@@ -19,27 +24,29 @@ type ToolFrameProps = {
 
 /**
  * The shared shape of a free tool page: hero, the tool itself, what you get,
- * FAQ, closing CTA, sibling tools, and the JSON-LD blocks.
+ * any longer sections, FAQ, closing CTA, sibling tools, and the JSON-LD blocks.
  */
 export function ToolFrame({
   tool,
   heading,
+  wideHeading = false,
   subhead,
   highlights,
+  sections,
   faqs,
   cta,
   children,
 }: ToolFrameProps) {
   return (
     <article className="mx-auto max-w-5xl">
-      <header className="max-w-3xl">
+      <header className={wideHeading ? undefined : "max-w-3xl"}>
         <p className="text-sm font-medium text-[var(--color-brand-accent)]">
           Free tool
         </p>
         <h1 className="mt-3 text-4xl font-semibold leading-tight tracking-tight text-neutral-950 md:text-6xl">
           {heading}
         </h1>
-        <p className="mt-5 text-lg leading-8 text-[var(--color-brand-muted)]">
+        <p className="mt-5 max-w-3xl text-lg leading-8 text-[var(--color-brand-muted)]">
           {subhead}
         </p>
       </header>
@@ -69,6 +76,17 @@ export function ToolFrame({
           ))}
         </ol>
       </section>
+
+      {sections?.map((section) => (
+        <section key={section.heading} className="mt-12 max-w-3xl">
+          <h2 className="text-2xl font-semibold tracking-tight text-neutral-950">
+            {section.heading}
+          </h2>
+          <div className="mt-3 space-y-3 text-base leading-7 text-neutral-700 [&_a]:font-medium [&_a]:text-neutral-950 [&_a]:underline [&_a]:decoration-[var(--color-brand-accent)] [&_a]:underline-offset-4 [&_ol]:list-decimal [&_ol]:space-y-2 [&_ol]:pl-5 [&_strong]:text-neutral-950 [&_ul]:list-disc [&_ul]:space-y-2 [&_ul]:pl-5">
+            {section.body}
+          </div>
+        </section>
+      ))}
 
       <section className="mt-12">
         <h2 className="text-2xl font-semibold tracking-tight text-neutral-950">

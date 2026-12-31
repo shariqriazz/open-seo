@@ -1,4 +1,6 @@
+import { paidSearchOptions } from "@/client/lib/paidSearchOptions";
 import { useQuery } from "@tanstack/react-query";
+import { keepSameTarget } from "./keepSameTarget";
 import { getDomainPagesPage } from "@/serverFunctions/domain";
 import { toPageSortMode } from "@/client/features/domain/utils";
 import type { ResearchScope } from "@/shared/researchScope";
@@ -23,20 +25,21 @@ type DomainPagesQueryInput = {
 
 export function useDomainPagesQuery(input: DomainPagesQueryInput) {
   const pageSortMode = toPageSortMode(input.sortMode);
+  const queryKey = [
+    "domain-pages",
+    input.projectId,
+    input.domain,
+    input.scope,
+    input.locationCode,
+    input.page,
+    input.pageSize,
+    pageSortMode,
+    input.sortOrder,
+    input.appliedFilters,
+  ];
   return useQuery({
-    enabled: input.enabled && Boolean(input.domain),
-    queryKey: [
-      "domain-pages",
-      input.projectId,
-      input.domain,
-      input.scope,
-      input.locationCode,
-      input.page,
-      input.pageSize,
-      pageSortMode,
-      input.sortOrder,
-      input.appliedFilters,
-    ],
+    ...paidSearchOptions(input.enabled && Boolean(input.domain)),
+    queryKey,
     queryFn: () =>
       getDomainPagesPage({
         data: {
@@ -52,5 +55,7 @@ export function useDomainPagesQuery(input: DomainPagesQueryInput) {
         },
       }),
     staleTime: 60_000,
+    // A new page, sort or filter keeps the rows on screen until it arrives.
+    placeholderData: keepSameTarget(queryKey),
   });
 }

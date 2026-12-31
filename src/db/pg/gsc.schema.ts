@@ -20,9 +20,14 @@ export const gscConnections = pgTable(
     organizationId: text("organization_id")
       .notNull()
       .references(() => organization.id, { onDelete: "cascade" }),
-    // Stored verbatim from sites.list — "sc-domain:example.com" or
-    // "https://example.com/". Never normalize; GSC matches it byte-for-byte.
+    // Stored verbatim from sites.list — "sc-domain:example.com",
+    // "https://example.com/", or "sc-creator-profile:...". Never normalize;
+    // GSC matches it byte-for-byte.
     siteUrl: text("site_url").notNull(),
+    // Populated from sites.list `platformProperty` for social/video properties
+    // (e.g. platform "youtube", handle "@channel"); null for website properties.
+    platform: text("platform"),
+    platformHandle: text("platform_handle"),
     // Whose google-search-console grant getAccessToken should use.
     connectedByUserId: text("connected_by_user_id").notNull(),
     gscAccountId: text("gsc_account_id"),
@@ -34,5 +39,8 @@ export const gscConnections = pgTable(
     // One selected property per project in v1; switching replaces the row.
     uniqueIndex("gsc_connections_project_idx").on(table.projectId),
     index("gsc_connections_organization_idx").on(table.organizationId),
+    index("gsc_connections_connector_idx")
+      .on(table.connectedByUserId, table.gscAccountId)
+      .concurrently(),
   ],
 );
